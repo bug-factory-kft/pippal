@@ -51,7 +51,7 @@ jobs:
     # service runner (that one has no visible desktop).
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, windows, pippal-interactive]
+    runs-on: bf-windows
 
     steps:
       - uses: actions/checkout@v4

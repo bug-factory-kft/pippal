@@ -54,7 +54,7 @@ jobs:
     # Same self-hosted Windows host the logged-in user staged the
     # bundle on. NO desktop is needed here — this job runs no journey,
     # it only reads the already-staged directory and uploads it.
-    runs-on: [self-hosted, windows, pippal-windows]
+    runs-on: bf-windows
 
     steps:
       - name: Resolve + verify the staged Tier-2 evidence bundle

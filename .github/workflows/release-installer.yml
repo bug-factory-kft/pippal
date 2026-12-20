@@ -1,5 +1,6 @@
-# Build the PipPal (free) Windows installer and upload it as a workflow
-# artifact.  Only members with repo write access can trigger this workflow.
+# Build the PipPal (free) Windows test installer and upload it to our own
+# store (teszt-telepitok bucket on the homelab), not to GitHub.  Only members
+# with repo write access can trigger this workflow.
 #
 # Trigger: manual (workflow_dispatch) only.
 #
@@ -10,10 +11,11 @@
 #    it into piper/ — replaces the 14-byte stub committed for dev.
 # 3. pip install the package + runtime deps + PyInstaller.
 # 4. pyinstaller packaging/pippal.spec  -> dist/PipPal/
-# 5. Install Inno Setup via Chocolatey.
-# 6. ISCC packaging/installer/pippal.iss  -> dist/PipPal-Setup-0.3.4.exe
-# 7. Upload the installer as a workflow artifact (retained 30 days).
-# 8. If a v0.3.4 GitHub Release already exists, attach the installer to it.
+# 5. ISCC packaging/installer/pippal.iss  -> dist/PipPal-Setup-<ver>.exe
+#    (Inno Setup 6 is preinstalled on bf-windows).
+# 6. bf-tar telepito-feltolt -> teszt-telepitok/pippal/<ver>-r<run>.<attempt>/
+#    (kept: the last 10 builds; older ones go after 60 days). No GitHub
+#    artifact and no Release asset. Install: `bf-telepit pippal`.
 
 name: Build Windows Installer
 
@@ -24,7 +26,7 @@ jobs:
   build-installer:
     runs-on: bf-windows
     permissions:
-      contents: write   # needed for gh release upload
+      contents: read
 
     steps:
       # ------------------------------------------------------------------
@@ -109,63 +111,42 @@ jobs:
           Write-Host "dist\PipPal\PipPal.exe: $size bytes"
 
       # ------------------------------------------------------------------
-      # 5. Install Inno Setup
-      # ------------------------------------------------------------------
-      - name: Install Inno Setup via Chocolatey
-        run: choco install innosetup -y --no-progress
-
-      # ------------------------------------------------------------------
-      # 6. Compile the installer
+      # 5. Compile the installer (Inno Setup 6 is preinstalled on bf-windows;
+      #    the runner has no Chocolatey)
       # ------------------------------------------------------------------
       - name: Compile Inno Setup installer
+        id: installer
         shell: pwsh
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            # Chocolatey may install a different version — try to locate it.
-            $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*" -Filter ISCC.exe -Recurse |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*", "$env:ProgramFiles\Inno Setup*" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue |
                     Select-Object -First 1 -ExpandProperty FullName
-            if (-not $iscc) { throw "ISCC.exe not found after choco install innosetup." }
+            if (-not $iscc) { throw "ISCC.exe (Inno Setup 6) not found on this runner." }
           }
           Write-Host "ISCC: $iscc"
           & $iscc "packaging\installer\pippal.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
-          $installer = "dist\PipPal-Setup-0.3.4.exe"
+          $ver = (Select-String -Path "packaging\installer\pippal.iss" -Pattern '^#define MyAppVersion\s+"([^"]+)"').Matches[0].Groups[1].Value
+          $installer = "dist\PipPal-Setup-$ver.exe"
           if (-not (Test-Path $installer)) {
             throw "Installer not found at $installer after ISCC run."
           }
           $size = (Get-Item $installer).Length
-          Write-Host "dist\PipPal-Setup-0.3.4.exe: $size bytes"
+          Write-Host "${installer}: $size bytes"
+          "path=$installer" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
 
       # ------------------------------------------------------------------
-      # 7. Upload installer as a workflow artifact (30-day retention)
+      # 6. Publish the test installer to our own store (teszt-telepitok
+      #    bucket, homelab), never to GitHub artifacts or Release assets.
+      #    Install on János's machine: bf-telepit pippal
       # ------------------------------------------------------------------
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload test installer (bf-tar telepito-feltolt)
+        uses: ./.github/actions/bf-tar
         with:
-          name: PipPal-Setup-0.3.4
-          path: dist/PipPal-Setup-0.3.4.exe
-          retention-days: 30
-
-      # ------------------------------------------------------------------
-      # 8. Attach to GitHub Release (only if v0.3.4 release already exists)
-      # ------------------------------------------------------------------
-      - name: Attach to GitHub Release (if v0.3.4 exists)
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tag       = "v0.3.4"
-          $installer = "dist\PipPal-Setup-0.3.4.exe"
-
-          # gh release view exits non-zero when the tag/release doesn't exist.
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag found — attaching installer ..."
-            gh release upload $tag $installer --clobber
-            Write-Host "Attached: $installer -> $tag"
-          } else {
-            Write-Host "Release $tag not found — skipping gh release upload."
-            Write-Host "The installer is still available as a workflow artifact above."
-          }
+          command: telepito-feltolt
+          path: ${{ steps.installer.outputs.path }}
+          projekt: pippal
+          verzio: ${{ steps.installer.outputs.version }}-r${{ github.run_number }}.${{ github.run_attempt }}
