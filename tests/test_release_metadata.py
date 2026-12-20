@@ -20,11 +20,19 @@ def test_release_version_surfaces_are_synchronized() -> None:
     assert changelog.index(f"## {VERSION}") < changelog.index("## 0.3.3")
 
 
-def test_release_workflow_targets_current_installer_and_tag() -> None:
+def test_release_workflow_builds_current_installer_into_own_store() -> None:
+    """The test installer goes to the homelab store (bf-tar telepito-feltolt), never to
+    a GitHub artifact or Release asset; its version comes from the .iss MyAppVersion,
+    which test_release_version_surfaces_are_synchronized pins to VERSION."""
     workflow = (ROOT / ".github/workflows/release-installer.yml").read_text(encoding="utf-8")
 
-    assert "PipPal-Setup-0.3.4.exe" in workflow
-    assert "name: PipPal-Setup-0.3.4" in workflow
-    assert '$tag       = "v0.3.4"' in workflow
+    assert "runs-on: bf-windows" in workflow
+    assert "#define MyAppVersion" in workflow
+    assert 'dist\\PipPal-Setup-$ver.exe' in workflow
+    assert "command: telepito-feltolt" in workflow
+    assert "projekt: pippal" in workflow
+    assert "actions/upload-artifact" not in workflow
+    assert "gh release" not in workflow
+    assert "choco install" not in workflow
     assert "PipPal-Setup-0.3.3" not in workflow
     assert "v0.3.3" not in workflow

@@ -56,6 +56,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # bf-windows is a fresh VM for every job: no ~/piper-repro cache as on
+      # the old pippal-interactive host. Fetch the real piper engine and the
+      # en_US-ryan-high voice the journeys use (same pinned sources as
+      # e2e-windows.yml and the in-app Voice Manager), and point the suite
+      # at them. No GitHub cache or artifact is involved.
+      - name: Prepare piper-repro (real piper engine + en_US-ryan-high voice)
+        shell: pwsh
+        env:
+          PIPER_VERSION: "2023.11.14-2"
+          VOICES_REVISION: "b4e358ffcb232591bf73a540e70f7de528e4174a"
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'piper-repro'
+          New-Item -ItemType Directory -Force -Path (Join-Path $root 'voices') | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'piper.zip'
+          Invoke-WebRequest -Uri "https://github.com/rhasspy/piper/releases/download/$env:PIPER_VERSION/piper_windows_amd64.zip" -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+          Remove-Item -LiteralPath $zip
+          if ((Get-Item (Join-Path $root 'piper\piper.exe')).Length -lt 100000) { throw 'piper.exe looks like a stub' }
+          $base = "https://huggingface.co/rhasspy/piper-voices/resolve/$env:VOICES_REVISION/en/en_US/ryan/high"
+          foreach ($f in 'en_US-ryan-high.onnx', 'en_US-ryan-high.onnx.json') {
+            Invoke-WebRequest -Uri "$base/$f" -OutFile (Join-Path $root "voices\$f")
+          }
+          Get-ChildItem -Recurse $root -File | Select-Object -First 8 FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
+          "PIPPAL_PIPER_REPRO_DIR=$root" >> $env:GITHUB_ENV
+
       - name: Run Tier-2 journey suite (real launched WebView2 app)
         shell: powershell
         run: |
