@@ -1,4 +1,4 @@
-# Copy of bug-factory-kft/bf-platform actions/bf-tar (commit 7569ce1, PR #22). pippal is a public repo, so it keeps
+# Copy of bug-factory-kft/bf-platform actions/bf-tar (PR #22, branch claude/bf-tar-telepito). pippal is a public repo, so it keeps
 # its own copy instead of depending on an action in the private bf-platform repo. Update both together.
 name: bf-tar
 description: >-

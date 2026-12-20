@@ -8,6 +8,8 @@
 set -euo pipefail
 
 die() { echo "::error title=bf-tar::$*" >&2; exit 1; }
+# Anything that fails under set -e without its own die still leaves an ::error line in the log.
+trap 'rc=$?; echo "::error title=bf-tar::line $LINENO: \"$BASH_COMMAND\" failed (exit $rc)" >&2' ERR
 
 cmd="${BF_TAR_COMMAND:-}"
 case "$cmd" in
@@ -47,14 +49,18 @@ trap 'rm -rf "$tmp"' EXIT
 umask 077
 printf 'user = "%s:%s"\n' "${!ak_var}" "${!sk_var}" > "$tmp/auth"
 
-s3() { # curl to the store; retries cover a fresh pod whose network policy is not synced yet
+# Time limits: connect 10 s; a whole transfer 120 s + 1 s per 2 MB (so a stuck request cannot hang until the
+# job timeout). BF_TAR_MAX_TIME overrides the limit of a download, whose size is not known in advance.
+tmax() { echo $(( 120 + ${1:-0} / 2000000 )); }
+s3() { # s3 <max-time-s> <curl args...>; 3 retries (5 s apart) also cover a fresh pod whose network policy is not synced yet
+  local mt="$1"; shift
   curl --silent --show-error --fail-with-body -K "$tmp/auth" --aws-sigv4 "aws:amz:${BF_TAR_REGION}:s3" \
-    --retry 5 --retry-delay 3 --retry-connrefused --retry-all-errors --connect-timeout 10 "$@"
+    --connect-timeout 10 --max-time "$mt" --retry 3 --retry-delay 5 --retry-connrefused --retry-all-errors "$@"
 }
 out() { [ -n "${GITHUB_OUTPUT:-}" ] && echo "$1=$2" >> "$GITHUB_OUTPUT" || true; }
 status() { # HTTP status of a HEAD request (no --fail: 404 is an answer here)
-  curl --silent --show-error -K "$tmp/auth" --aws-sigv4 "aws:amz:${BF_TAR_REGION}:s3" --retry 5 --retry-delay 3 \
-    --retry-connrefused --connect-timeout 10 -I -o /dev/null -w '%{http_code}' "$1"
+  curl --silent --show-error -K "$tmp/auth" --aws-sigv4 "aws:amz:${BF_TAR_REGION}:s3" --retry 3 --retry-delay 5 \
+    --retry-connrefused --connect-timeout 10 --max-time 30 -I -o /dev/null -w '%{http_code}' "$1"
 }
 fsize() { stat -c %s "$1"; }
 
@@ -75,20 +81,20 @@ case "$cmd" in
     sha="$(sha256sum "$src" | cut -d' ' -f1)"
     size="$(fsize "$src")"
     echo "bf-tar: upload $path ($kind, $size bytes) -> $bucket/$key"
-    s3 -X PUT -T "$src" \
+    s3 "$(tmax "$size")" -X PUT -T "$src" \
       -H "x-amz-content-sha256: $sha" \
       -H "x-amz-meta-bf-kind: $kind" \
       -H "x-amz-meta-sha256: $sha" \
       -H "Content-Type: application/octet-stream" \
-      -o "$tmp/resp" "$BF_TAR_ENDPOINT/$bucket/$key" || { cat "$tmp/resp" >&2 2>/dev/null; die "upload failed."; }
+      -o "$tmp/resp" "$BF_TAR_ENDPOINT/$bucket/$key" || { rc=$?; cat "$tmp/resp" >&2 2>/dev/null || true; die "upload of $bucket/$key failed (curl exit $rc)."; }
     ;;
   download)
     [ -n "$name" ] || die "name is required for download."
     [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "name may only contain letters, digits, '.', '_', '-' (got '$name')."
     key="$repo/$run_id/$name"
     echo "bf-tar: download $bucket/$key -> $path"
-    s3 -D "$tmp/headers" -o "$tmp/payload" "$BF_TAR_ENDPOINT/$bucket/$key" \
-      || { cat "$tmp/payload" >&2 2>/dev/null; die "download failed (does $bucket/$key exist? ci-artifact keeps 14 days, ci-cache 7)."; }
+    s3 "${BF_TAR_MAX_TIME:-3600}" -D "$tmp/headers" -o "$tmp/payload" "$BF_TAR_ENDPOINT/$bucket/$key" \
+      || { rc=$?; cat "$tmp/payload" >&2 2>/dev/null || true; die "download of $bucket/$key failed (curl exit $rc; does it exist? ci-artifact keeps 14 days, ci-cache 7)."; }
     hdr() { tr -d '\r' < "$tmp/headers" | awk -v k="$1" 'BEGIN{IGNORECASE=1} tolower($1)==tolower(k)":" {print $2}' | tail -1; }
     kind="$(hdr x-amz-meta-bf-kind)"; want="$(hdr x-amz-meta-sha256)"
     sha="$(sha256sum "$tmp/payload" | cut -d' ' -f1)"
@@ -140,15 +146,15 @@ case "$cmd" in
     found=0; for f in "${files[@]}"; do [ "$(basename "$f")" = "$fo" ] && found=1; done
     [ "$found" = 1 ] || die "fo-fajl '$fo' is not among the uploaded files."
     base="$BF_TAR_ENDPOINT/$bucket/$projekt"
-    st="$(status "$base/$verzio/manifest.json")" || die "the store is not reachable."
+    st="$(status "$base/$verzio/manifest.json")" || die "the store is not reachable (curl exit $?, $BF_TAR_ENDPOINT)."
     [ "$st" = 404 ] || die "$projekt/$verzio already exists (HTTP $st); versions are immutable, pick another verzio."
     lista=""; fo_sha=""; fo_size=""
     for f in "${files[@]}"; do
       n="$(basename "$f")"; sha="$(sha256sum "$f" | cut -d' ' -f1)"; size="$(fsize "$f")"
       echo "bf-tar: telepito $projekt/$verzio/$n ($size bytes) sha256 $sha"
-      s3 -X PUT -T "$f" -H "x-amz-content-sha256: $sha" -H "x-amz-meta-sha256: $sha" \
+      s3 "$(tmax "$size")" -X PUT -T "$f" -H "x-amz-content-sha256: $sha" -H "x-amz-meta-sha256: $sha" \
         -H "Content-Type: application/octet-stream" -o "$tmp/resp" "$base/$verzio/$n" \
-        || { cat "$tmp/resp" >&2 2>/dev/null; die "upload of $n failed."; }
+        || { rc=$?; cat "$tmp/resp" >&2 2>/dev/null || true; die "upload of $projekt/$verzio/$n failed (curl exit $rc)."; }
       lista="$lista${lista:+,}{\"nev\":\"$n\",\"sha256\":\"$sha\",\"meret\":$size}"
       [ "$n" = "$fo" ] && { fo_sha="$sha"; fo_size="$size"; }
     done
@@ -159,9 +165,9 @@ case "$cmd" in
       "$projekt" "$verzio" "$fo" "$fo_sha" "$fo_size" "$commit" "$ido" "$repo" "$run_id" "$run_url" "$ref" "$lista" > "$tmp/manifest.json"
     for k in "$verzio/manifest.json" "legujabb.json"; do
       msha="$(sha256sum "$tmp/manifest.json" | cut -d' ' -f1)"
-      s3 -X PUT -T "$tmp/manifest.json" -H "x-amz-content-sha256: $msha" -H "x-amz-meta-sha256: $msha" \
+      s3 60 -X PUT -T "$tmp/manifest.json" -H "x-amz-content-sha256: $msha" -H "x-amz-meta-sha256: $msha" \
         -H "Content-Type: application/json" -o "$tmp/resp" "$base/$k" \
-        || { cat "$tmp/resp" >&2 2>/dev/null; die "writing $projekt/$k failed."; }
+        || { rc=$?; cat "$tmp/resp" >&2 2>/dev/null || true; die "writing $projekt/$k failed (curl exit $rc)."; }
     done
     echo "bf-tar: telepito kesz: $projekt/$verzio (fo fajl $fo, sha256 $fo_sha); legujabb.json frissitve"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
