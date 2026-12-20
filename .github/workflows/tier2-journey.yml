@@ -49,6 +49,8 @@ jobs:
     # desktop session, so it can show + drive the real pywebview
     # WebView2 window over CDP. NOT the Session-0 `pippal-windows`
     # service runner (that one has no visible desktop).
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, windows, pippal-interactive]
 
     steps:
@@ -106,21 +108,6 @@ jobs:
             exit $rc
           }
 
-      - name: Upload Tier-2 journey evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          # The downloadable Tier-2 artifact (Tier-1's equivalent of an
-          # attached report, for the release/journey lane): report.html,
-          # junit xml, JSON summary, step logs, per-journey real-window
-          # screenshots + app.log + cdp.json proof, the scrubbable
-          # Playwright trace.zip, and the real screen/window .mp4
-          # recordings (ffmpeg gdigrab -- installed on this host).
-          name: tier2-journey-evidence
-          path: ${{ runner.temp }}/tier2
-          if-no-files-found: error
-          retention-days: 14
-
       - name: Job summary
         if: always()
         shell: powershell
@@ -141,7 +128,7 @@ jobs:
           $lines = @(
             "## Tier-2 Journey E2E",
             "",
-            "Artifact: **tier2-journey-evidence**",
+            "Evidence stays on the runner host (no GitHub artifact): $evidence",
             "",
             "| | |",
             "|---|---|",

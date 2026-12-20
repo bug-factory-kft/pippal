@@ -93,20 +93,6 @@ jobs:
           "total_bytes=$totalBytes"         >> $env:GITHUB_OUTPUT
           Write-Host ("Found {0} files, {1:N0} bytes." -f $files.Count, $totalBytes)
 
-      - name: Upload Tier-2 journey evidence
-        uses: actions/upload-artifact@v4
-        with:
-          # The downloadable Tier-2 artifact (Tier-1's equivalent of an
-          # attached report): per-journey Playwright trace.zip (open
-          # with `playwright show-trace <file>`), the screen/window
-          # .mp4 (or the .frames contact-sheet fallback), report.html,
-          # junit xml, JSON summary, step logs, per-journey real-window
-          # screenshots + app.log + cdp.json proof, and the manifest.
-          name: tier2-journey-evidence
-          path: ${{ steps.stage.outputs.stage_latest }}
-          if-no-files-found: error
-          retention-days: 14
-
       - name: Job summary
         if: always()
         shell: pwsh
@@ -117,7 +103,7 @@ jobs:
           $lines = @(
             "## Tier-2 journey evidence published",
             "",
-            "Artifact: **tier2-journey-evidence**",
+            "No GitHub artifact is uploaded: the bundle stays on the runner host (see below).",
             "",
             "| | |",
             "|---|---|",
