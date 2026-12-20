@@ -22,7 +22,7 @@ on:
 
 jobs:
   build-installer:
-    runs-on: windows-latest
+    runs-on: bf-windows
     permissions:
       contents: write   # needed for gh release upload
 
