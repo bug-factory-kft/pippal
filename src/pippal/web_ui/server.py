@@ -55,8 +55,10 @@ _MAX_BRIDGE_BODY_BYTES = 2 * 1024 * 1024
 _BRIDGE_BODY_READ_TIMEOUT_SECONDS = 1.0
 # Staged close after a rejection that leaves request bytes unread: how long
 # and how much the server keeps discarding before it closes (RFC 9112 9.6).
+# The byte cap has to be well above ``_MAX_BRIDGE_BODY_BYTES``: a client whose
+# body is too large sends all of it before it looks for the 413.
 _REJECT_DISCARD_SECONDS = 1.0
-_REJECT_DISCARD_MAX_BYTES = 64 * 1024
+_REJECT_DISCARD_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _public_methods(bridge: PipPalBridge) -> set[str]:
@@ -120,7 +122,7 @@ class _Handler(SimpleHTTPRequestHandler):
         return None
 
     def _reject_unread(self, code: int, message: str | None = None) -> None:
-        """Reject a bridge request whose body is left unread, then close it.
+        """Reject a POST whose body is (partly) left unread, then close it.
 
         The body is never parsed or dispatched. But on Windows, closing a
         socket while request bytes are still arriving makes the stack send
@@ -150,7 +152,7 @@ class _Handler(SimpleHTTPRequestHandler):
                 self.connection.settimeout(remaining_timeout)
                 try:
                     chunk = self.connection.recv(
-                        min(16 * 1024, _REJECT_DISCARD_MAX_BYTES - discarded)
+                        min(64 * 1024, _REJECT_DISCARD_MAX_BYTES - discarded)
                     )
                 except (OSError, ValueError):
                     break
@@ -165,7 +167,7 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.path.rstrip("/") != "/bridge":
-            self.send_error(404)
+            self._reject_unread(404)
             return
         rejection_status = self._bridge_rejection_status()
         if has_invalid_http_headers(self.headers):
@@ -216,8 +218,8 @@ class _Handler(SimpleHTTPRequestHandler):
         finally:
             self.connection.settimeout(previous_timeout)
         if read_failed or len(body) != length:
-            self.close_connection = True
-            self.send_error(400, "bad JSON")
+            # The rest of the body may still be on its way.
+            self._reject_unread(400, "bad JSON")
             return
         if rejection_status is not None:
             self.close_connection = True
