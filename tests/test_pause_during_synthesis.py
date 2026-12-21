@@ -20,6 +20,7 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -81,6 +82,22 @@ def test_pause_during_first_chunk_synthesis_holds_audio_and_overlay(
 
     monkeypatch.setattr(_playback.winsound, "PlaySound", _record_play_sound)
 
+    # The playback loop sleeps PAUSE_POLL_S only while it holds a paused
+    # chunk, so each such sleep is the signal "the loop saw the pause and is
+    # holding". It comes after everything _play_chunk does with the chunk.
+    holding = threading.Event()
+
+    def _observed_sleep(seconds: float) -> None:
+        if seconds == _playback.PAUSE_POLL_S:
+            holding.set()
+        time.sleep(seconds)
+
+    monkeypatch.setattr(
+        _playback,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=_observed_sleep),
+    )
+
     reader = threading.Thread(
         target=engine._read_text_impl,
         args=("A pause pressed while this sentence is still loading.",),
@@ -102,10 +119,10 @@ def test_pause_during_first_chunk_synthesis_holds_audio_and_overlay(
             lambda: overlay.snapshot()["chunk_text"] != "",
             "the chunk to be armed on the overlay",
         )
-        # Give the loop the same chance it had before the fix to start audio
-        # or clear the paused flag: wait until it is genuinely holding in the
-        # paused branch of _wait_for_chunk_end (it polls _is_paused there).
-        time.sleep(0.3)
+        # The loop has now had its chance to start audio or to clear the
+        # paused flag: it is genuinely holding in the paused branch of
+        # _wait_for_chunk_end.
+        assert holding.wait(_DEADLINE_S), "the loop never held the paused chunk"
 
         snap = overlay.snapshot()
         assert engine.is_paused is True

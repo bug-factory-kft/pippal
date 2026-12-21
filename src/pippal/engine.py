@@ -16,6 +16,7 @@ imports Tk."""
 from __future__ import annotations
 
 import threading
+import time
 import winsound
 from collections.abc import Callable
 from pathlib import Path
@@ -96,6 +97,15 @@ class TTSEngine:
         self._chunk_idx: int = 0
         self._skip_to: int | None = None
         self._is_paused: bool = False
+        # The token a pause was pressed on. A pause belongs to one read; a
+        # flow that took a new token without clearing the flag (an extension
+        # handler) must not inherit it.
+        self._pause_token: int | None = None
+        # When the audio output was first silenced since the playback loop
+        # last started a sound (``time.monotonic``), or None while nobody has
+        # touched it. The loop reads this instead of guessing from timing
+        # whether its sound is still playing and where it stopped.
+        self._audio_cut_at: float | None = None
 
         self._queue: list[str] = []
 
@@ -167,33 +177,22 @@ class TTSEngine:
         if self._onboarding_timer is not None:
             self._onboarding_timer.cancel()
             self._onboarding_timer = None
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._silence_audio()
+        self._sync_overlay_paused()
         ov = self._overlay()
-        if ov is not None:
-            ov.set_paused(False)
-            if was_speaking:
-                ov.set_state("done")
+        if ov is not None and was_speaking:
+            ov.set_state("done")
 
     def pause_toggle(self) -> None:
         with self.lock:
             if not self.is_speaking and not self._is_paused:
                 return
             self._is_paused = not self._is_paused
+            self._pause_token = self.token
             paused = self._is_paused
-        ov = self._overlay()
         if paused:
-            try:
-                winsound.PlaySound(None, winsound.SND_PURGE)
-            except Exception:
-                pass
-            if ov is not None:
-                ov.set_paused(True)
-        else:
-            if ov is not None:
-                ov.set_paused(False)
+            self._silence_audio()
+        self._sync_overlay_paused()
 
     @property
     def is_paused(self) -> bool:
@@ -227,10 +226,7 @@ class TTSEngine:
             # holding the lock so we read a consistent view.
             target_text = self._chunks[target]
             total = len(self._chunks)
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._silence_audio()
         # Show the target chunk text + a loading indicator immediately, before
         # the playback loop wakes up and re-synthesises the missing WAV.
         # duration=0.0 and offset_s=0.0 — the real values will be filled in
@@ -309,6 +305,48 @@ class TTSEngine:
     def _overlay(self) -> _OverlayProto | None:
         return self.overlay_ref() if self.overlay_ref else None
 
+    def _silence_audio(self) -> None:
+        """Stop whatever is playing and leave a mark for the playback loop.
+
+        The caller changes the engine state first (pause, token, seek) and
+        silences afterwards, so this can land late, on a sound the loop has
+        started since. The mark lets the loop notice and carry on from the
+        exact spot instead of waiting out a silent chunk. Do not call this
+        with ``self.lock`` held."""
+        try:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+        with self.lock:
+            if self._audio_cut_at is None:
+                self._audio_cut_at = time.monotonic()
+
+    def _take_token_locked(self) -> int:
+        """Start a new user action: cancel the current read and drop its
+        pause, so the new read is never born paused. Caller holds the lock
+        and calls ``_sync_overlay_paused`` after releasing it."""
+        self.token += 1
+        self._is_paused = False
+        return self.token
+
+    def _sync_overlay_paused(self) -> None:
+        """Make the overlay show the engine's current pause state.
+
+        Pause, resume, stop and the playback loop all touch the overlay from
+        their own threads, outside the lock. Every one of them publishes the
+        *current* flag and re-checks it afterwards, so whoever writes last
+        always leaves the true state behind."""
+        ov = self._overlay()
+        if ov is None:
+            return
+        while True:
+            with self.lock:
+                paused = self._is_paused
+            ov.set_paused(paused)
+            with self.lock:
+                if self._is_paused == paused:
+                    return
+
     def _is_cancelled(self, my_token: int) -> bool:
         with self.lock:
             return my_token != self.token
@@ -369,20 +407,17 @@ class TTSEngine:
         if self._onboarding_timer is not None:
             self._onboarding_timer.cancel()
             self._onboarding_timer = None
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._silence_audio()
 
         ov = self._overlay()
         with self.lock:
-            self.token += 1
-            my_token = self.token
+            my_token = self._take_token_locked()
             # Pretend we're synthesising — Stop handler in the overlay
             # looks at is_speaking to decide whether to flip the panel
             # to "done", and we want it to.
             self.is_speaking = True
             self._onboarding_active = True
+        self._sync_overlay_paused()
 
         duration = onboarding.play_no_voice_clip(overlay=ov)
         if duration <= 0:
@@ -401,6 +436,8 @@ class TTSEngine:
                     return
                 self._onboarding_active = False
                 self.is_speaking = False
+                self._is_paused = False
+            self._sync_overlay_paused()
             if ov is not None:
                 try:
                     ov.set_state("done")
@@ -499,19 +536,24 @@ class TTSEngine:
         if self._maybe_play_onboarding():
             return
         with self.lock:
-            self.token += 1
-            my_token = self.token
+            my_token = self._take_token_locked()
             self._queue = []
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._silence_audio()
+        self._sync_overlay_paused()
 
         ov = self._overlay()
         text = clipboard_capture.capture_for_action(self, "speak")
         if self._is_cancelled(my_token):
             return
         if not text:
+            # The read this action cancelled is over and no new one starts:
+            # leave the engine idle, otherwise the next Queue would append to
+            # a read that no longer exists and never be heard.
+            with self.lock:
+                if self.token == my_token:
+                    self.is_speaking = False
+                    self._is_paused = False
+            self._sync_overlay_paused()
             self._record_activation_capture_failure()
             if ov is not None:
                 ov.show_message(t("overlay.msg.no_text_selected"))
@@ -523,6 +565,8 @@ class TTSEngine:
         self._mark_activation_selected_text_complete()
         self._remember(text)
         with self.lock:
+            if self.token != my_token:
+                return  # stopped or replaced meanwhile; not ours to mark busy
             self.is_speaking = True
         playback.synthesize_and_play(self, text, my_token)
 
@@ -560,9 +604,9 @@ class TTSEngine:
         # emits ``reading``.
         self._remember(text)
         with self.lock:
-            self.token += 1
-            my_token = self.token
+            my_token = self._take_token_locked()
             self.is_speaking = True
+        self._sync_overlay_paused()
         playback.synthesize_and_play(self, text, my_token)
 
     def _read_text_impl(self, text: str) -> None:
@@ -574,14 +618,11 @@ class TTSEngine:
         if not text:
             return
         with self.lock:
-            self.token += 1
-            my_token = self.token
+            my_token = self._take_token_locked()
             self.is_speaking = True
             self._queue = []
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._silence_audio()
+        self._sync_overlay_paused()
         self._remember(text)
         playback.synthesize_and_play(self, text, my_token)
 
@@ -594,12 +635,9 @@ class TTSEngine:
         if not text:
             return
         with self.lock:
-            self.token += 1
-            my_token = self.token
+            my_token = self._take_token_locked()
             self.is_speaking = True
             self._queue = []
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._silence_audio()
+        self._sync_overlay_paused()
         playback.synthesize_and_play(self, text, my_token)
