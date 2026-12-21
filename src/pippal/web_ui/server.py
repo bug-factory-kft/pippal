@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -52,6 +53,10 @@ WEBUI_DIR = _resolve_webui_dir()
 
 _MAX_BRIDGE_BODY_BYTES = 2 * 1024 * 1024
 _BRIDGE_BODY_READ_TIMEOUT_SECONDS = 1.0
+# Staged close after a rejection that leaves request bytes unread: how long
+# and how much the server keeps discarding before it closes (RFC 9112 9.6).
+_REJECT_DISCARD_SECONDS = 1.0
+_REJECT_DISCARD_MAX_BYTES = 64 * 1024
 
 
 def _public_methods(bridge: PipPalBridge) -> set[str]:
@@ -114,36 +119,75 @@ class _Handler(SimpleHTTPRequestHandler):
             return 415
         return None
 
+    def _reject_unread(self, code: int, message: str | None = None) -> None:
+        """Reject a bridge request whose body is left unread, then close it.
+
+        The body is never parsed or dispatched. But on Windows, closing a
+        socket while request bytes are still arriving makes the stack send
+        a reset, and the client then loses the error response it has not
+        read yet (WinError 10053). So after the response the server
+        half-closes and discards what is still arriving, bounded by
+        ``_REJECT_DISCARD_SECONDS`` and ``_REJECT_DISCARD_MAX_BYTES``,
+        until the client closes (the staged close of RFC 9112 section 9.6).
+        The discarded bytes go straight from the socket to nowhere; they
+        never reach ``rfile`` or the bridge.
+        """
+        self.close_connection = True
+        self.send_error(code, message)
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+        except (OSError, ValueError):
+            return
+        previous_timeout = self.connection.gettimeout()
+        deadline = time.monotonic() + _REJECT_DISCARD_SECONDS
+        discarded = 0
+        try:
+            while discarded < _REJECT_DISCARD_MAX_BYTES:
+                remaining_timeout = deadline - time.monotonic()
+                if remaining_timeout <= 0:
+                    break
+                self.connection.settimeout(remaining_timeout)
+                try:
+                    chunk = self.connection.recv(
+                        min(16 * 1024, _REJECT_DISCARD_MAX_BYTES - discarded)
+                    )
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                discarded += len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(previous_timeout)
+            except OSError:
+                pass
+
     def do_POST(self) -> None:
         if self.path.rstrip("/") != "/bridge":
             self.send_error(404)
             return
         rejection_status = self._bridge_rejection_status()
         if has_invalid_http_headers(self.headers):
-            self.close_connection = True
-            self.send_error(400)
+            self._reject_unread(400)
             return
         if self.headers.get_all("Transfer-Encoding", []):
-            self.close_connection = True
-            self.send_error(400)
+            self._reject_unread(400)
             return
         content_lengths = self.headers.get_all("Content-Length", [])
         if len(content_lengths) != 1:
-            self.close_connection = True
-            self.send_error(400)
+            self._reject_unread(400)
             return
         raw_length = content_lengths[0].strip(" \t")
         if re.fullmatch(r"[0-9]+", raw_length) is None:
-            self.close_connection = True
-            self.send_error(400)
+            self._reject_unread(400)
             return
         normalized_length = raw_length.lstrip("0") or "0"
         max_length = str(_MAX_BRIDGE_BODY_BYTES)
         if len(normalized_length) > len(max_length) or (
             len(normalized_length) == len(max_length) and normalized_length > max_length
         ):
-            self.close_connection = True
-            self.send_error(413, "payload too large")
+            self._reject_unread(413, "payload too large")
             return
         length = int(normalized_length)
         # A response followed by a close while POST bytes are still pending can
