@@ -68,6 +68,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import expect
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -151,6 +152,12 @@ def step(request: pytest.FixtureRequest) -> _StepLogger:
     return logger
 
 
+# Playwright's default ``expect`` budget is 5000 ms and stays that way
+# locally. A slower CI machine raises it through this variable instead of
+# editing the tests; explicit ``timeout=`` arguments are not affected.
+_EXPECT_TIMEOUT_ENV = "PIPPAL_E2E_EXPECT_TIMEOUT_MS"
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Scope the step-log formatting to the e2e/web run ONLY.
 
@@ -172,6 +179,52 @@ def pytest_configure(config: pytest.Config) -> None:
     # workflow still passes it explicitly for clarity.
     if not config.getoption("log_cli_level"):
         config.option.log_cli_level = "INFO"
+    expect_timeout_ms = os.environ.get(_EXPECT_TIMEOUT_ENV, "").strip()
+    if expect_timeout_ms:
+        expect.set_options(timeout=float(expect_timeout_ms))
+
+
+# ==========================================================================
+# NETWORK DIAGNOSTICS — a surface that never boots must say which request died
+# ==========================================================================
+
+
+_CALL_FAILED = pytest.StashKey[bool]()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call":
+        item.stash[_CALL_FAILED] = report.failed
+
+
+@pytest.fixture(autouse=True)
+def log_network_problems(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Log failed requests and page errors; on a failed test also the
+    requests that never finished. Observability only: it never changes a
+    test result. Requests cancelled by a navigation or by closing the page
+    (``net::ERR_ABORTED``) are normal and stay silent."""
+    if "page" not in request.fixturenames:
+        yield
+        return
+    page = request.getfixturevalue("page")
+    pending: dict[object, str] = {}
+
+    def _failed(req) -> None:
+        pending.pop(req, None)
+        if req.failure != "net::ERR_ABORTED":
+            _STEP_LOG.warning("  ! request failed: %s %s (%s)", req.method, req.url, req.failure)
+
+    page.on("request", lambda req: pending.__setitem__(req, f"{req.method} {req.url}"))
+    page.on("requestfinished", lambda req: pending.pop(req, None))
+    page.on("requestfailed", _failed)
+    page.on("pageerror", lambda exc: _STEP_LOG.warning("  ! page error: %s", exc))
+    yield
+    if request.node.stash.get(_CALL_FAILED, False):
+        for what in list(pending.values()):
+            _STEP_LOG.warning("  ! request never finished: %s", what)
 
 
 # Modules that did `from ..paths import <CONST>` at import time and so

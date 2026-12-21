@@ -78,6 +78,9 @@ jobs:
           # (tests/) job in ci.yml is untouched.
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
+          # bf-windows is ~1.7x slower than the previous runner: raise
+          # Playwright's default expect() budget (5000 ms) here only.
+          PIPPAL_E2E_EXPECT_TIMEOUT_MS: "15000"
         run: |
           # Headless is the pytest-playwright default — no --headed is
           # passed, so no browser window and no pywebview window. The
