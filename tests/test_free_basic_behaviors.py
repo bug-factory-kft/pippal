@@ -368,18 +368,29 @@ class TestBug2AsyncVoiceInstall:
             done_event.set()
             return "test-voice.onnx"
 
+        import time
+
+        # Keep both patches active until the worker has finished: the worker
+        # resolves the voice and streams it on its own thread, after
+        # install_voice_async has already returned.
         with patch("pippal.web_ui.bridge.PipPalBridge._voice_by_id",
                    return_value={"id": "test", "label": "Test"}), \
              patch.object(bridge, "_stream_voice_with_progress", side_effect=fake_stream):
             r = bridge.install_voice_async("test")
+            task_id = r["task_id"]
+            assert done_event.wait(timeout=10.0), "the install worker never streamed"
+            # After the stream the worker still saves the config and resets the
+            # backend before it marks the task done. Wait for that real state
+            # instead of a fixed sleep (50 ms was not enough on a loaded runner).
+            deadline = time.monotonic() + 10.0
+            status = bridge.voice_install_status(task_id)
+            while not status.get("done") and time.monotonic() < deadline:
+                time.sleep(0.01)
+                status = bridge.voice_install_status(task_id)
 
-        task_id = r["task_id"]
-        done_event.wait(timeout=5.0)
-        # Give the thread a moment to update done flag
-        import time
-        time.sleep(0.05)
-        status = bridge.voice_install_status(task_id)
         assert status.get("done") is True
+        assert status.get("running") is False
+        assert status.get("error") == ""
         assert status.get("installed") == "test-voice.onnx"
 
     def test_app_js_has_voice_install_status_call(self):
