@@ -589,3 +589,73 @@ def test_navigation_during_a_pause_moves_but_stays_paused(
     assert rig.speaker.heard(target) - heard_before == _once()
     rig.clock.advance(5.0)
     _assert_finished(rig)
+
+
+# ---------------------------------------------------------------------------
+# An extension cancels one read without a new token
+# ---------------------------------------------------------------------------
+
+
+class _OwnedRead:
+    """A read an extension runs through a proxy with its own cancellation.
+
+    Once cancelled, ``_is_cancelled`` says so although the token is still
+    current, and writes to the engine are dropped.
+    """
+
+    def __init__(self, engine: TTSEngine) -> None:
+        object.__setattr__(self, "engine", engine)
+        object.__setattr__(self, "cancelled", threading.Event())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.engine, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if not self.cancelled.is_set():
+            setattr(self.engine, name, value)
+
+    def _is_cancelled(self, token: int) -> bool:
+        return self.cancelled.is_set() or self.engine._is_cancelled(token)
+
+
+def _owned_read(rig: Rig, text: str) -> tuple[_OwnedRead, threading.Thread]:
+    owner = _OwnedRead(rig.engine)
+    with rig.engine.lock:
+        rig.engine.token += 1
+        token = rig.engine.token
+        rig.engine.is_speaking = True
+    return owner, rig.clock.start(playback.synthesize_and_play, owner, text, token)
+
+
+def test_extension_cancel_stops_the_sound_at_once(rig: Rig) -> None:
+    owner, thread = _owned_read(rig, "first|second")
+    rig.clock.advance(0.3)
+    assert rig.speaker.audible == "first"
+
+    owner.cancelled.set()
+    rig.clock.advance(0.2)
+    assert rig.speaker.audible is None
+    rig.clock.advance(5.0)
+    assert rig.speaker.heard("first") < 0.5
+    assert rig.speaker.heard("second") == 0.0
+    thread.join(_WATCHDOG_S)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("cancel_first", [True, False], ids=["cancel-pause", "pause-cancel"])
+def test_extension_cancel_around_a_pause_stays_silent_after_resume(
+    rig: Rig, cancel_first: bool
+) -> None:
+    owner, thread = _owned_read(rig, "first|second")
+    rig.clock.advance(0.3)
+    steps = [owner.cancelled.set, rig.engine.pause_toggle]
+    for step in steps if cancel_first else reversed(steps):
+        step()
+    rig.engine.pause_toggle()  # resume before the loop could look
+    rig.clock.advance(5.0)
+
+    assert rig.speaker.audible is None
+    assert rig.speaker.heard("first") < 0.5
+    assert rig.speaker.heard("second") == 0.0
+    thread.join(_WATCHDOG_S)
+    assert not thread.is_alive()

@@ -361,6 +361,8 @@ def _claim_audio_start(engine: TTSEngine, my_token: int) -> bool:
     a sound now: not cancelled, not paused, no navigation pending. A yes also
     clears the "silenced" mark, so any later silencing is seen as one that
     may have hit the sound about to start."""
+    if engine._is_cancelled(my_token):  # see _wait_for_chunk_end
+        return False
     with engine.lock:
         if (
             my_token != engine.token
@@ -575,7 +577,10 @@ def _wait_for_chunk_end(
             seeked = engine._skip_to is not None
             paused = engine._is_paused
             cut_at = engine._audio_cut_at
-        if cancelled:
+        # ``_is_cancelled`` is the overridable hook: an extension can cancel
+        # one read through it without a new token. It takes the engine lock
+        # itself, so it is asked outside of it.
+        if cancelled or engine._is_cancelled(my_token):
             if held_at is None:
                 # Our sound may have started after the canceller silenced the
                 # output. The new read may be playing by now too, so leave
