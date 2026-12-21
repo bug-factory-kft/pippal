@@ -207,6 +207,18 @@ class _Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 
+class _WebUiServer(ThreadingHTTPServer):
+    """``ThreadingHTTPServer`` with a listen backlog that fits a page load.
+
+    ``socketserver`` defaults to a backlog of 5. HTTP/1.0 opens a new
+    connection per file, so a page load can fill it while the accept loop
+    waits for CPU. Windows then refuses the connection, a JS module is
+    lost, and the surface stays blank.
+    """
+
+    request_queue_size = 128
+
+
 def start_web_ui_server(
     bridge: PipPalBridge,
     host: str = "127.0.0.1",
@@ -222,7 +234,7 @@ def start_web_ui_server(
         (_Handler,),
         {"bridge": bridge, "allowed": _public_methods(bridge)},
     )
-    srv = ThreadingHTTPServer((host, port), handler)
+    srv = _WebUiServer((host, port), handler)
     actual_port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, actual_port

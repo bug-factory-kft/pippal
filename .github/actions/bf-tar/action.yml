@@ -1,0 +1,101 @@
+# Copy of bug-factory-kft/bf-platform actions/bf-tar (PR #22, branch claude/bf-tar-telepito). pippal is a public repo, so it keeps
+# its own copy instead of depending on an action in the private bf-platform repo. Update both together.
+name: bf-tar
+description: >-
+  Upload a file or directory to, or download it from, the Bug Factory homelab object store (S3, Garage).
+  Replaces actions/upload-artifact and actions/download-artifact on the bf-linux runners, and publishes
+  test installers (telepito-feltolt) from bf-linux or bf-windows. Never uses GitHub storage.
+inputs:
+  command:
+    description: "upload, download or telepito-feltolt"
+    required: true
+  path:
+    description: >-
+      upload: the file or directory to send. download: where to put it (a directory is created if needed;
+      a file goes into it under its own name, a directory upload is unpacked into it).
+      telepito-feltolt: the installer file, or a directory whose top-level files (at most 20) form one version.
+    required: false
+    default: "."
+  name:
+    description: "Object name inside the run's prefix. Letters, digits, '.', '_', '-'. Default for upload: the basename of path."
+    required: false
+    default: ""
+  bucket:
+    description: "ci-artifact (kept 14 days) or ci-cache (kept 7 days). Ignored by telepito-feltolt (always teszt-telepitok)."
+    required: false
+    default: ci-artifact
+  repository:
+    description: "Key prefix part 1. Default: the current owner/repo."
+    required: false
+    default: ${{ github.repository }}
+  run-id:
+    description: "Key prefix part 2. Default: the current run id (so jobs of one run see each other's uploads)."
+    required: false
+    default: ${{ github.run_id }}
+  projekt:
+    description: "telepito-feltolt: the project name (lowercase). Default: the repository name, lowercased."
+    required: false
+    default: ""
+  verzio:
+    description: "telepito-feltolt: the version folder. Default: <UTC date-time>-<commit8>. Versions are immutable."
+    required: false
+    default: ""
+  fo-fajl:
+    description: "telepito-feltolt: which uploaded file bf-telepit starts. Default: the first .exe/.msi/.msix/.ps1/.apk/.zip."
+    required: false
+    default: ""
+outputs:
+  key:
+    description: "upload/download: <repository>/<run-id>/<name>. telepito-feltolt: <projekt>/<verzio>."
+    value: ${{ steps.tar.outputs.key || steps.tarwin.outputs.key }}
+  sha256:
+    description: "SHA-256 of the uploaded or downloaded object (telepito-feltolt: of the main file)."
+    value: ${{ steps.tar.outputs.sha256 || steps.tarwin.outputs.sha256 }}
+  size:
+    description: "Size of the object in bytes (telepito-feltolt: of the main file)."
+    value: ${{ steps.tar.outputs.size || steps.tarwin.outputs.size }}
+  projekt:
+    description: "telepito-feltolt: the project name used."
+    value: ${{ steps.tar.outputs.projekt || steps.tarwin.outputs.projekt }}
+  verzio:
+    description: "telepito-feltolt: the version used."
+    value: ${{ steps.tar.outputs.verzio || steps.tarwin.outputs.verzio }}
+runs:
+  using: composite
+  steps:
+    - id: tar
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        BF_TAR_COMMAND: ${{ inputs.command }}
+        BF_TAR_PATH: ${{ inputs.path }}
+        BF_TAR_NAME: ${{ inputs.name }}
+        BF_TAR_BUCKET: ${{ inputs.bucket }}
+        BF_TAR_REPOSITORY: ${{ inputs.repository }}
+        BF_TAR_RUN_ID: ${{ inputs.run-id }}
+        BF_TAR_PROJEKT: ${{ inputs.projekt }}
+        BF_TAR_VERZIO: ${{ inputs.verzio }}
+        BF_TAR_FO_FAJL: ${{ inputs.fo-fajl }}
+      run: bash "$GITHUB_ACTION_PATH/bf-tar.sh"
+    # Windows: the same script under Git for Windows' bash, called by full path so that WSL's bash.exe
+    # (C:\Windows\System32\bash.exe) can never be picked up from PATH.
+    - id: tarwin
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BF_TAR_COMMAND: ${{ inputs.command }}
+        BF_TAR_PATH: ${{ inputs.path }}
+        BF_TAR_NAME: ${{ inputs.name }}
+        BF_TAR_BUCKET: ${{ inputs.bucket }}
+        BF_TAR_REPOSITORY: ${{ inputs.repository }}
+        BF_TAR_RUN_ID: ${{ inputs.run-id }}
+        BF_TAR_PROJEKT: ${{ inputs.projekt }}
+        BF_TAR_VERZIO: ${{ inputs.verzio }}
+        BF_TAR_FO_FAJL: ${{ inputs.fo-fajl }}
+      run: |
+        $bash = @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe") |
+          Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+        if (-not $bash) { Write-Output '::error title=bf-tar::Git for Windows (bash.exe) is missing on this runner.'; exit 1 }
+        $env:BF_TAR_PATH = $env:BF_TAR_PATH -replace '\\', '/'
+        & $bash ("$env:GITHUB_ACTION_PATH/bf-tar.sh" -replace '\\', '/')
+        exit $LASTEXITCODE

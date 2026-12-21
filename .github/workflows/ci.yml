@@ -16,7 +16,9 @@ jobs:
   # reported immediately while the test job is still pulling deps.
   lint:
     name: Lint
-    runs-on: [self-hosted, windows, pippal-windows]
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bf-windows
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,7 +43,9 @@ jobs:
   # 140 tests in tests/, benchmarks/ excluded by pytest.ini.
   unit-tests:
     name: Unit tests
-    runs-on: [self-hosted, windows, pippal-windows]
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bf-windows
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -104,7 +108,9 @@ jobs:
   # against the baseline they remember from the previous PR.
   benchmarks:
     name: Benchmarks
-    runs-on: [self-hosted, windows, pippal-windows]
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bf-windows
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

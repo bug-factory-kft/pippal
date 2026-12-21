@@ -1,0 +1,2 @@
+# bash must get LF line endings on Windows runners too (Git for Windows checks out with autocrlf).
+*.sh text eol=lf

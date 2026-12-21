@@ -14,7 +14,9 @@ permissions:
 jobs:
   install-surface-smoke:
     name: Install surface smoke
-    runs-on: [self-hosted, windows, pippal-windows]
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bf-windows
 
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +41,9 @@ jobs:
     # logged-in interactive runner. What works headless: the synth
     # subprocess + WAV file inspection, which is the highest-value
     # bit anyway.
-    runs-on: [self-hosted, windows, pippal-windows]
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bf-windows
 
     env:
       PIPER_VERSION: "2023.11.14-2"
@@ -53,15 +57,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
 
-      - name: Cache piper binary + voice
-        id: cache-piper
-        uses: actions/cache@v4
-        with:
-          path: e2e-cache/
-          key: piper-${{ env.PIPER_VERSION }}-${{ env.VOICE }}-v1
-
-      - name: Download piper.exe (cache miss)
-        if: steps.cache-piper.outputs.cache-hit != 'true'
+      - name: Download piper.exe
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path e2e-cache/piper -Force | Out-Null
@@ -71,8 +67,7 @@ jobs:
           Remove-Item piper.zip
           Get-ChildItem e2e-cache/piper -Recurse | Select-Object -First 5 FullName
 
-      - name: Download voice model (cache miss)
-        if: steps.cache-piper.outputs.cache-hit != 'true'
+      - name: Download voice model
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path e2e-cache/voices -Force | Out-Null

@@ -2,7 +2,7 @@ name: Update benchmark baseline
 
 # Manual trigger only — running this regenerates the
 # bench-baselines/ directory from a fresh measurement on the
-# self-hosted runner. Download the resulting artifact, commit it
+# self-hosted runner. Copy the baseline JSON from the job summary, commit it
 # to the repo, and the next CI run will compare against the new
 # numbers.
 #
@@ -46,9 +46,13 @@ jobs:
               --benchmark-columns=mean,stddev,ops \
               --benchmark-sort=mean
 
-      - name: Upload baseline as artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-baseline
-          path: bench-baselines/
-          if-no-files-found: error
+      # No GitHub artifact: the baseline JSON goes into the job summary;
+      # copy it from there into bench-baselines/ and commit it.
+      - name: Baseline to job summary
+        run: |
+          for f in $(find bench-baselines -name "*.json" | sort); do
+            echo "### $f" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          done

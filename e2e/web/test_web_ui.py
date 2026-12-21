@@ -875,31 +875,40 @@ def test_read_aloud_full_real_path_wav_karaoke_history(
 # ---------------------------------------------------------------------------
 
 def test_overlay_panel_buttons_call_engine(page: Page, app_url: str, backend, step):
-    _goto(page, app_url, "overlay", step)
-    expect(page.get_by_test_id("overlay-panel")).to_be_visible()
-    for tag in ("overlay-prev", "overlay-replay", "overlay-next", "overlay-close"):
-        expect(page.get_by_test_id(tag)).to_be_visible()
-    step.check("overlay panel + prev/replay/next/close buttons visible")
-
-    # The close button maps to engine.stop(); clicking it must bump the
-    # cancellation token (engine.stop increments engine.token).
     engine = backend["engine"]
-    with engine.lock:
-        before = engine.token
-    step(f"click overlay close (token before = {before})")
-    page.get_by_test_id("overlay-close").click()
+    try:
+        # The panel is hidden by design while the engine is idle: the first
+        # engine_state poll hides it. Without a live session this test only
+        # passed when it outran that poll.
+        _start_reading_session(page, app_url, step)
+        expect(page.locator("body")).to_have_attribute(
+            "data-overlay-state", "reading", timeout=8000
+        )
+        expect(page.get_by_test_id("overlay-panel")).to_be_visible()
+        for tag in ("overlay-prev", "overlay-replay", "overlay-next", "overlay-close"):
+            expect(page.get_by_test_id(tag)).to_be_visible()
+        step.check("overlay panel + prev/replay/next/close buttons visible")
 
-    def _stopped() -> bool:
+        # The close button maps to engine.stop(); clicking it must bump the
+        # cancellation token (engine.stop increments engine.token).
         with engine.lock:
-            return engine.token > before
+            before = engine.token
+        step(f"click overlay close (token before = {before})")
+        page.get_by_test_id("overlay-close").click()
 
-    deadline = page.evaluate("Date.now()") + 4000
-    while page.evaluate("Date.now()") < deadline and not _stopped():
-        page.wait_for_timeout(100)
-    assert _stopped(), "overlay close did not reach engine.stop()"
-    with engine.lock:
-        after = engine.token
-    step.check(f"overlay close reached engine.stop() (token {before} -> {after})")
+        def _stopped() -> bool:
+            with engine.lock:
+                return engine.token > before
+
+        deadline = page.evaluate("Date.now()") + 4000
+        while page.evaluate("Date.now()") < deadline and not _stopped():
+            page.wait_for_timeout(100)
+        assert _stopped(), "overlay close did not reach engine.stop()"
+        with engine.lock:
+            after = engine.token
+        step.check(f"overlay close reached engine.stop() (token {before} -> {after})")
+    finally:
+        engine.stop()
 
 
 def test_overlay_reflects_live_reading_session(

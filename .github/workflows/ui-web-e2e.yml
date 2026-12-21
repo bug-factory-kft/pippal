@@ -38,7 +38,9 @@ jobs:
     # Org-level self-hosted Windows runner (LocalSystem, headless).
     # actions/setup-python@v5 works there. No interactive desktop is
     # needed because the suite is served + headless (see header).
-    runs-on: [self-hosted, windows, pippal-windows]
+    # Fork PRs must not run on our self-hosted machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bf-windows
 
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +78,9 @@ jobs:
           # (tests/) job in ci.yml is untouched.
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
+          # bf-windows is ~1.7x slower than the previous runner: raise
+          # Playwright's default expect() budget (5000 ms) here only.
+          PIPPAL_E2E_EXPECT_TIMEOUT_MS: "15000"
         run: |
           # Headless is the pytest-playwright default — no --headed is
           # passed, so no browser window and no pywebview window. The
@@ -111,17 +116,3 @@ jobs:
             --output=playwright-report/artifacts `
             --html=playwright-report/report.html `
             --self-contained-html
-
-      - name: Upload Playwright report + traces + videos + screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          # Always-on artifact (if: always()) — even on a fully green
-          # run: per-test trace.zip (open with
-          # `playwright show-trace <file>`), per-test video (.webm),
-          # per-test screenshot, and the self-contained HTML report.
-          # See e2e/web/README.md for how to open each.
-          name: web-ui-e2e-playwright-report
-          path: playwright-report/
-          if-no-files-found: warn
-          retention-days: 14
