@@ -375,14 +375,26 @@ def _play_chunk(
         offset = _karaoke_offset_s(engine)
         ov.start_chunk(chunks[idx], dur, idx, len(chunks), offset_s=offset)
 
-    try:
-        winsound.PlaySound(
-            str(wav_path),
-            winsound.SND_FILENAME | winsound.SND_ASYNC,
-        )
-    except Exception:
-        safe_unlink(wav_path)
-        return idx + 1
+    # A pause pressed while this chunk was still synthesising (the loading
+    # phase) must hold now that the audio is ready. ``start_chunk`` above
+    # clears the overlay's paused flag, and starting the audio would play it
+    # while the engine is paused. Re-assert the pause on the overlay and leave
+    # the audio to ``_wait_for_chunk_end``, which holds in its paused branch
+    # and starts the chunk from its beginning on resume.
+    with engine.lock:
+        paused_before_audio = engine._is_paused
+    if paused_before_audio:
+        if ov is not None:
+            ov.set_paused(True)
+    else:
+        try:
+            winsound.PlaySound(
+                str(wav_path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC,
+            )
+        except Exception:
+            safe_unlink(wav_path)
+            return idx + 1
 
     # A real chunk is now genuinely playing — emit a metadata-only structured
     # playback diagnostic so Trace records a real playback event for EVERY
