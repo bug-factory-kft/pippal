@@ -71,6 +71,11 @@ class TTSEngine:
         # Serialises clipboard capture across hotkeys / tray actions so
         # two near-simultaneous reads can't interleave their probes.
         self._capture_lock = threading.Lock()
+        # Serialises prev/next/replay presses among themselves. Unlike
+        # ``self.lock`` it may be held while calling the overlay; the
+        # playback loop never takes it. Re-entrant in case an overlay calls
+        # back into ``seek``.
+        self._seek_lock = threading.RLock()
 
         self.token: int = 0
         self.is_speaking: bool = False
@@ -173,6 +178,8 @@ class TTSEngine:
             self.is_speaking = False
             self._is_paused = False
             self._queue = []
+            self._chunks = []  # nothing left to navigate, see ``seek``
+            self._chunk_paths = []
             self._onboarding_active = False
         if self._onboarding_timer is not None:
             self._onboarding_timer.cancel()
@@ -209,9 +216,18 @@ class TTSEngine:
         Immediately updates the overlay to show the target chunk's text in a
         'thinking' (loading) state so the UI responds instantly, independent
         of the background re-synthesis that follows when the WAV is not cached.
+
+        The loading state is written BEFORE the navigation is handed to the
+        playback loop, so the loop's own "reading" always comes later and the
+        loader can never cover a chunk that is already playing.
         """
+        with self._seek_lock:
+            self._seek_serialised(delta)
+
+    def _seek_serialised(self, delta: int) -> None:
         with self.lock:
-            if not self._chunks:
+            chunks = self._chunks
+            if not chunks:
                 return
             # Accumulate from the PENDING target when a navigation is already
             # in flight, falling back to the engine's _chunk_idx. The loop is
@@ -223,21 +239,28 @@ class TTSEngine:
             # (clamped to the last chunk) so the snapshot chunk_idx tracks the
             # cumulative navigation, not a coalesced single step.
             base = self._skip_to if self._skip_to is not None else self._chunk_idx
-            target = max(0, min(len(self._chunks) - 1, base + delta))
-            self._skip_to = target
-            # Snapshot the state needed for the overlay update while still
-            # holding the lock so we read a consistent view.
-            target_text = self._chunks[target]
-            total = len(self._chunks)
-        self._silence_audio()
+            target = max(0, min(len(chunks) - 1, base + delta))
         # Show the target chunk text + a loading indicator immediately, before
         # the playback loop wakes up and re-synthesises the missing WAV.
         # duration=0.0 and offset_s=0.0 — the real values will be filled in
         # by _play_chunk once synthesis completes and audio actually starts.
         ov = self._overlay()
         if ov is not None:
-            ov.start_chunk(target_text, 0.0, target, total, offset_s=0.0)
+            ov.start_chunk(chunks[target], 0.0, target, len(chunks), offset_s=0.0)
             ov.set_state("thinking")
+        with self.lock:
+            # Still the same read? The loop drops ``_chunks`` in the same step
+            # in which it decides to finish, so a target accepted here is
+            # always picked up.
+            accepted = self._chunks is chunks
+            if accepted:
+                self._skip_to = target
+            speaking = self.is_speaking
+        if accepted:
+            self._silence_audio()
+        elif ov is not None and not speaking:
+            # The read ended meanwhile and nothing would replace the loader.
+            ov.set_state("done")
 
     def prev_chunk(self) -> None:
         if self._onboarding_active:
@@ -330,6 +353,8 @@ class TTSEngine:
         and calls ``_sync_overlay_paused`` after releasing it."""
         self.token += 1
         self._is_paused = False
+        self._chunks = []  # prev/next must not act on the cancelled read
+        self._chunk_paths = []
         return self.token
 
     def _sync_overlay_paused(self) -> None:
