@@ -253,6 +253,7 @@ equal the Total.
 > 404s by default — `control_routes_enabled=False`, `command_server.py`
 > route gating unchanged); J8 covers only the genuinely-reachable UC-D3
 > transport, and UC-D5/UC-D10 stay covered by their existing Tier-1 test.
+> (Outdated: the panel has a pause button, and J8 now covers it too.)
 >
 > Arithmetic is exact: every section's covered+partial+missing equals
 > its Use-cases (14+0+0=14, 21+0+0=21, 9+0+0=9, 10+0+0=10, 9+0+0=9,

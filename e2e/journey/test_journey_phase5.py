@@ -65,32 +65,12 @@ splitter, the playback loop, the overlay and the bridge are the real ones,
 only ``piper.exe`` is not run. Its chunks do not end during the journey, so
 the position moves when the test presses a button and never otherwise.
 
-  **HONEST SCOPE FINDING (verified on the real launched app — NOT
-  fake-green).** UC-D5 (paused chip) / UC-D10 (pause→silence→resume)
-  are **NOT added as a Tier-2 journey leg**, by a verified product
-  fact: the **real desktop web overlay window has no pause control** —
-  its only transport buttons are prev / replay / next / close
-  (``webui/js/overlay.js``), so nothing in it sends the
-  ``overlay_action("pause")`` that the web ``/bridge`` would accept; and
-  the only genuine product pause paths are the
-  **global hotkey** ``hotkey_pause`` (an OS low-level-keyboard-hook
-  keystroke — the documented OS boundary CDP cannot drive, "testing
-  Windows, not PipPal") and the IPC ``/pause`` *control route*, which
-  ``command_server.start_command_server`` gates behind
-  ``control_routes_enabled`` (**default ``False``**) and
-  ``app_web.main`` never enables — so ``POST /pause`` genuinely
-  **404s** on the real launched desktop process (empirically verified
-  here: real ``HTTP 404`` from the launched app's command server).
-  Driving pause through a route that 404s on the real product, or
-  asserting a journey leg that no real user surface can reach, would be
-  fake-green — so it is **not claimed**. UC-D5/UC-D10 remain genuinely
-  **covered by their existing Tier-1 test**
-  (``e2e/web/test_core_interactions.py::test_pause_silences_and_resume_
-  replays_then_seek_while_paused`` — the real ``engine.pause_toggle`` +
-  the unmodified ``pippal.playback`` loop), unchanged. J8's honest
-  additive value is the **UC-D3** launched-app transport, which IS a
-  real user-reachable surface. (``command_server.py`` is protected —
-  not changed here.)
+  J8 also covers **pause / resume** (UC-D5/UC-D10) through the same
+  transport, the panel's own pause button. The other pause paths stay out:
+  the global hotkey is an OS keystroke CDP cannot drive, and the IPC
+  ``/pause`` control route is off in the launched app (``app_web.main``
+  never enables ``control_routes_enabled``). What the audio does inside one
+  paused chunk is Tier-1's and the unit tests' business.
 
 The hermetic ``cmd_port`` / ``cmd_token`` of the launched app are on the
 ``RealApp`` handle, so J7 can run the registered ``open_file`` command with
@@ -104,6 +84,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -388,26 +369,8 @@ def test_j7_context_menu_install_read_through_it_remove(
 
 
 # ==========================================================================
-# J8 — UC-D3: replay / prev / next transport during a real read on the
-#       REAL launched desktop app's overlay
-#
-# HONEST SCOPE FINDING (see this module's docstring): UC-D5 (paused
-# chip) / UC-D10 (pause->silence->resume) are NOT a Tier-2 journey leg —
-# the real desktop web overlay window has NO pause control (only prev/
-# replay/next/close, webui/js/overlay.js), so nothing in it sends the
-# overlay_action("pause") that the web /bridge would accept, and the only
-# genuine pause paths are the global
-# hotkey (an OS keystroke boundary CDP cannot drive) and the IPC
-# /pause control route which command_server gates behind
-# control_routes_enabled (default False; app_web.main never enables it)
-# so POST /pause genuinely 404s on the real launched process (verified).
-# Driving pause through a 404 route / a non-existent user surface would
-# be fake-green. UC-D5/UC-D10 stay genuinely covered by their existing
-# Tier-1 test (test_core_interactions.py::test_pause_silences_and_
-# resume_replays_then_seek_while_paused — the real engine.pause_toggle
-# + unmodified pippal.playback). J8's honest additive value is the
-# UC-D3 launched-app transport, which IS a real user-reachable surface
-# (the overlay window's prev/replay/next buttons).
+# J8 — UC-D3/UC-D5/UC-D10: replay / prev / next / pause during a read on
+#      the REAL launched desktop app's overlay
 # ==========================================================================
 
 def _press(app, button: str, *, expect: int) -> dict:
@@ -475,8 +438,8 @@ def test_j8_replay_skip_transport_during_real_read(
     ``engine.prev_chunk`` / ``replay_chunk`` / ``next_chunk``) — and
     asserts the real engine / real overlay ``chunk_idx`` on the running
     process, and which chunk it really starts to play.
-    Privilege/host-independent. (Pause/resume — UC-D5/UC-D10 — is the
-    honest-finding boundary documented above; it is NOT claimed here.)
+    Pause has to hold the read, also across a skip, and resume has to
+    bring the sound back where the user went. Privilege/host-independent.
     """
     app = real_app
     _attached_to_real_app(app, step)
@@ -522,7 +485,31 @@ def test_j8_replay_skip_transport_during_real_read(
         _press(app, "replay", expect=0)
         step.check("'replay' started chunk 0 again; the read is alive")
 
-    with step.group("J8.5 user closes the panel → the read must stop"):
+    with step.group(
+        "J8.5 UC-D5/UC-D10 — user pauses, skips while paused and resumes → "
+        "the read must be held, move and go on where the user went"
+    ):
+        before = len(app.sounds())
+        bridge_call(app.bridge_base, "overlay_action", "pause")
+        snap = app.state()
+        assert snap["is_paused"] and snap["is_speaking"], snap
+        assert snap["chunk_idx"] == 0, snap
+        bridge_call(app.bridge_base, "overlay_action", "next")
+        snap = app.state()
+        assert snap["is_paused"] and snap["chunk_idx"] == 1, snap
+        step.check("'pause' held the read; 'next' moved it to chunk 1, paused")
+        resumed_at = time.time()
+        bridge_call(app.bridge_base, "overlay_action", "pause")
+        sound = app.wait_for_sound(_J8_TEXT, chunk=1, after=before)
+        # Only a sound that came too early shows here. That a paused read
+        # stays silent for as long as it is held is proven on a virtual clock
+        # in tests/test_pause_state_machine.py.
+        assert sound["at"] >= resumed_at, "chunk 1 was heard while paused"
+        snap = app.state()
+        assert not snap["is_paused"] and snap["is_speaking"], snap
+        step.check("resumed: the read goes on with chunk 1")
+
+    with step.group("J8.6 user closes the panel → the read must stop"):
         bridge_call(app.bridge_base, "overlay_action", "close")
         snap = app.state()
         assert not snap["is_speaking"], snap

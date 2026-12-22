@@ -142,7 +142,7 @@ The harness has its own tests, without a window: `tests/test_journey_harness.py`
 | **J5** `test_j5_view_open_source_notices` | A licence-conscious user checks what is bundled | *View licences…* in Settings really opens the **Notices** window (new CDP target) showing the genuine licences text the backend resolved from disk, matching the backend resolver |
 | **J6** `test_journey_phase4.py::test_j6_corrupt_config_recovers_to_defaults_and_bak` | A returning user's `config.json` is corrupt; the app must recover | a corrupt `config.json` is pre-written into the fresh profile so the real `load_config` recovery runs at launch · the real app did **not** crash · the real `config.json.bak` is a **byte-for-byte** copy of the user's file · the running app's live `POST /bridge get_config` == the layered defaults · no corrupt config remains (UC-B21) |
 | **J7** `test_journey_phase5.py::test_j7_context_menu_install_read_through_it_remove` | A user installs the Windows right-click entry, reads a file **through it**, removes it | the launched app's OWN real `bridge.install_context_menu` does genuine per-user HKCU `reg add` · the real registry keys exist with the real `%1` command · the **exact registered command** (`python -m pippal.open_file <file>`, what Explorer spawns on a real right-click) is run with THIS launched app's hermetic IPC identity → the **running desktop process's engine** starts to read the file (playback journal, live `engine_state` and Recent history record it) · real `bridge.remove_context_menu` deletes the keys, the real registry is clean. Hermetic: machine-wide registry lock + always-remove teardown; privilege-independent (UC-B11/B13/B12) |
-| **J8** `test_journey_phase5.py::test_j8_replay_skip_transport_during_real_read` | A user skips/replays a sentence during a real read | a **multi-chunk** read (`chunk_total=4`) · `next` / `prev` genuinely move the real `chunk_idx` (0→1→0) on the running process and exactly that chunk is played · `replay` plays the current chunk again and the read stays alive · closing the panel stops it — all driven through the launched app's OWN real `POST /bridge` `overlay_action`, the **exact transport the real desktop overlay window's prev/replay/next buttons use** (UC-D3). *Honest finding:* pause/resume (UC-D5/UC-D10) is **not** a journey leg — the real desktop web overlay has no pause control and the IPC `/pause` route 404s by default; those stay covered by their existing Tier-1 test |
+| **J8** `test_journey_phase5.py::test_j8_replay_skip_transport_during_real_read` | A user skips/replays a sentence during a real read | a **multi-chunk** read (`chunk_total=4`) · `next` / `prev` genuinely move the real `chunk_idx` (0→1→0) on the running process and exactly that chunk is played · `replay` plays the current chunk again and the read stays alive · closing the panel stops it — all driven through the launched app's OWN real `POST /bridge` `overlay_action`, the **exact transport the real desktop overlay window's prev/replay/next buttons use** (UC-D3). Pause holds the read, also across a skip, and resume plays the chunk the user went to (UC-D5/UC-D10). |
 
 ### Genuinely non-journey-able controls (honest notes)
 
@@ -172,17 +172,10 @@ machine and stay covered by Tier-1's per-control real-effect tests:
   the **real launched desktop process** services the registered command
   end-to-end (Tier-1 only simulates it with a standalone command
   server). Tier-1's hermetic coverage stays the merge-gate row.
-- **Reader-transport *pause / resume* (UC-D5/UC-D10).** Honestly **not**
-  a Tier-2 journey leg (verified product fact): the real desktop web
-  overlay window has **no pause control** (only prev/replay/next/close),
-  so nothing in it sends the `overlay_action("pause")` that the web
-  `/bridge` would accept, and the only genuine pause
-  paths are the global hotkey (an OS keystroke boundary CDP cannot
-  drive) and the IPC `/pause` *control route* which `command_server`
-  gates behind `control_routes_enabled` (default `False`;
-  `app_web.main` never enables it) so `POST /pause` genuinely 404s on
-  the real launched process. J8 covers the genuinely-reachable UC-D3
-  transport; UC-D5/UC-D10 stay covered by their existing Tier-1 test.
+- **The other pause paths.** J8 pauses and resumes through the panel's own
+  pause button (UC-D5/UC-D10). The global hotkey is an OS keystroke CDP
+  cannot drive, and the IPC `/pause` *control route* is off in the launched
+  app, so `POST /pause` genuinely 404s there.
 - **Physical speaker output.** Asserting audible sound needs a loopback
   capture device this machine has none of. J2 asserts the engine
   *effect* (a real, non-silent RIFF/WAVE whose sound was started,
