@@ -11,8 +11,10 @@ fast the machine is.
 from __future__ import annotations
 
 import logging
+import socket
 import sys
 import threading
+import time
 import wave
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,6 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e" / "journey"))
 
+import _journey_helpers
 import _journey_voice
 import _journey_wait
 from _journey_app import RealApp
@@ -275,3 +278,27 @@ def test_bridge_error_is_final_and_not_retried(rig: _Rig) -> None:
             lambda: bridge_call(rig.app.bridge_base, "overlay_action", "typo"),
             what="an answer",
         )
+
+
+def test_hanging_bridge_is_named_and_not_blamed_on_the_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Also when only the ``failed`` question hangs, which the wait asks
+    more leniently than the condition."""
+    monkeypatch.setattr(_journey_helpers, "HANG_GUARD_S", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        base = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        with pytest.raises(BridgeError, match="bridge engine_state did not answer"):
+            wait_until(
+                lambda: False,
+                what="the sound of chunk 0",
+                failed=lambda: bridge_call(base, "engine_state"),
+            )
+
+
+def test_journal_knows_when_a_sound_started(rig: _Rig) -> None:
+    rig.may_synthesise.set()
+    before = time.time()
+    rig.app.bridge("read_text", _TEXT)
+    sound = rig.app.wait_for_sound(_TEXT, chunk=0)
+    assert before <= sound["at"] <= time.time()

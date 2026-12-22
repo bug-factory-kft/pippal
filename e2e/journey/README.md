@@ -175,7 +175,8 @@ machine and stay covered by Tier-1's per-control real-effect tests:
 - **Reader-transport *pause / resume* (UC-D5/UC-D10).** Honestly **not**
   a Tier-2 journey leg (verified product fact): the real desktop web
   overlay window has **no pause control** (only prev/replay/next/close),
-  the web `/bridge` has no `pause` method, and the only genuine pause
+  so nothing in it sends the `overlay_action("pause")` that the web
+  `/bridge` would accept, and the only genuine pause
   paths are the global hotkey (an OS keystroke boundary CDP cannot
   drive) and the IPC `/pause` *control route* which `command_server`
   gates behind `control_routes_enabled` (default `False`;

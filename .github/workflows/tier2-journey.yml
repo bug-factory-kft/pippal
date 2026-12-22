@@ -14,10 +14,8 @@ name: Tier-2 Journey E2E
 # (`pippal-interactive`) that runs IN the logged-in interactive desktop
 # session of the same host (started/persisted by an at-logon Scheduled
 # Task for the interactive user). That runner can show + drive the real
-# window, so this workflow runs the journey itself and uploads its
-# evidence bundle directly as the downloadable `tier2-journey-evidence`
-# artifact (Tier-1's equivalent of an attached report, but for the
-# heavier release/journey lane).
+# window, so this workflow runs the journey itself. The evidence stays
+# on the runner host; nothing is uploaded as an artifact.
 #
 # SCOPE GUARD (additive, non-interfering)
 # ---------------------------------------

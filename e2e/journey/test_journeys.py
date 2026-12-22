@@ -59,6 +59,7 @@ Non-journey-able controls (honest notes) are listed at the bottom of
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -396,7 +397,14 @@ def test_j2_read_aloud_speaks(real_app, step) -> None:
             lambda: not app.state()["is_speaking"], what="the end of the read"
         )
         assert [s["chunk"] for s in app.sounds()] == [0], app.sounds()
-        step.check("the read played its one chunk and ended by itself")
+        # Cut-off audio ends early. A slow machine can only end later, so
+        # this lower bound cannot fail for want of speed.
+        played = time.time() - sound["at"]
+        assert played > sound["seconds"] - 0.5, (
+            f"the read ended after {played:.2f}s of a "
+            f"{sound['seconds']:.2f}s WAV"
+        )
+        step.check("the read played its one chunk to the end")
 
     with step.group(
         "J2.4 Recent history must record the read text (so the user can "

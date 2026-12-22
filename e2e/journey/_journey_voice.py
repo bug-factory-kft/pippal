@@ -98,6 +98,7 @@ class PlaybackJournal(logging.Handler):
             return
         try:
             line = {
+                "at": record.created,
                 "chunk": record.chunk_index,
                 "total": record.chunk_total,
                 "engine": getattr(record, "engine", None),

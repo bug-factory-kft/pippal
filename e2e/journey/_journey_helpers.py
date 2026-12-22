@@ -44,6 +44,16 @@ def bridge_call(base: str, method: str, *args: Any) -> Any:
         # yet". But this is the app's answer, and it is final.
         answer = exc.read().decode("utf-8", errors="replace")
         raise BridgeError(f"bridge {method} -> {exc.code}: {answer}") from exc
+    except OSError as exc:
+        # "Refused" can mean "not up yet" and is left to the wait. An accepted
+        # call without an answer is a hang of the app itself: name the call,
+        # or the wait would blame whatever it happened to be waiting for.
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            raise BridgeError(
+                f"the app hangs: bridge {method} did not answer in "
+                f"{HANG_GUARD_S:.0f} s"
+            ) from exc
+        raise
 
 
 def config_on_disk(profile: Path) -> dict:

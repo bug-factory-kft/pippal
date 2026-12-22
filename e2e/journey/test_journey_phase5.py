@@ -70,8 +70,9 @@ the position moves when the test presses a button and never otherwise.
   are **NOT added as a Tier-2 journey leg**, by a verified product
   fact: the **real desktop web overlay window has no pause control** —
   its only transport buttons are prev / replay / next / close
-  (``webui/js/app.js:614-619``); the web ``/bridge`` exposes no
-  ``pause`` method; and the only genuine product pause paths are the
+  (``webui/js/overlay.js``), so nothing in it sends the
+  ``overlay_action("pause")`` that the web ``/bridge`` would accept; and
+  the only genuine product pause paths are the
   **global hotkey** ``hotkey_pause`` (an OS low-level-keyboard-hook
   keystroke — the documented OS boundary CDP cannot drive, "testing
   Windows, not PipPal") and the IPC ``/pause`` *control route*, which
@@ -393,8 +394,9 @@ def test_j7_context_menu_install_read_through_it_remove(
 # HONEST SCOPE FINDING (see this module's docstring): UC-D5 (paused
 # chip) / UC-D10 (pause->silence->resume) are NOT a Tier-2 journey leg —
 # the real desktop web overlay window has NO pause control (only prev/
-# replay/next/close, webui/js/app.js:614-619), the web /bridge exposes
-# no pause method, and the only genuine pause paths are the global
+# replay/next/close, webui/js/overlay.js), so nothing in it sends the
+# overlay_action("pause") that the web /bridge would accept, and the only
+# genuine pause paths are the global
 # hotkey (an OS keystroke boundary CDP cannot drive) and the IPC
 # /pause control route which command_server gates behind
 # control_routes_enabled (default False; app_web.main never enables it)
