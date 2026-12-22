@@ -70,8 +70,8 @@ the position moves when the test presses a button and never otherwise.
   button sends (``webui/js/overlay.js``). The other two ways to pause end in
   the same ``engine.pause_toggle`` and are not repeated here: the global
   hotkey is an OS keystroke CDP cannot drive, and the IPC ``/pause`` route
-  belongs to Tier-1. What the audio does inside one paused chunk is
-  Tier-1's and the unit tests' business.
+  has its unit test (``tests/test_command_server.py``). What the audio does
+  inside one paused chunk is Tier-1's and the unit tests' business.
 
 The hermetic ``cmd_port`` / ``cmd_token`` of the launched app are on the
 ``RealApp`` handle, so J7 can run the registered ``open_file`` command with
