@@ -104,23 +104,68 @@ def test_a_slow_sentence_is_waited_for_not_skipped(rig: Rig, slow: dict[str, flo
     _assert_finished(rig)
 
 
-def test_a_failing_sentence_is_still_stepped_over(rig: Rig, slow: dict[str, float]) -> None:
+def _record_synths(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, broken: str = ""
+) -> list[tuple[str, bool]]:
+    """Every synth as (sentence, whether the reader's own thread ran it).
+    The engine fails on the ``broken`` sentence."""
     synthesize = rig.engine._synthesize
-    tries: list[str] = []
+    calls: list[tuple[str, bool]] = []
+    reader: list[int] = []
 
-    def fail_b(text: str, out_path: Path, backend: Any = None) -> bool:
-        if text != "b":
-            return synthesize(text, out_path, backend=backend)
-        tries.append(text)
-        out_path.write_bytes(b"half a file")
-        return False
+    def recorded(text: str, out_path: Path, backend: Any = None) -> bool:
+        reader.append(threading.get_ident())  # the first chunk is always the reader's
+        calls.append((text, threading.get_ident() == reader[0]))
+        return text != broken and synthesize(text, out_path, backend=backend)
 
-    rig.engine._synthesize = fail_b
+    monkeypatch.setattr(rig.engine, "_synthesize", recorded)
+    return calls
+
+
+def test_a_failed_prefetch_is_retried_on_the_reader_thread(
+    rig: Rig, slow: dict[str, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Extensions override ``_synthesize`` and note a failure they see on the
+    reader's own thread. A sentence that fails twice is stepped over."""
+    calls = _record_synths(rig, monkeypatch, broken="b")
     rig.clock.start(rig.engine._read_text_impl, "a|b|c")
     rig.clock.advance(5.0)
-    assert len(tries) == 2  # the prefetch and one retry
+    assert calls == [("a", True), ("b", False), ("b", True), ("c", True)]
     assert rig.speaker.heard("c") == _once()
     assert rig.diag == [0, 2]
+    _assert_finished(rig)
+
+
+def test_a_sentence_nobody_prefetched_is_made_on_the_reader_thread(
+    rig: Rig, slow: dict[str, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _record_synths(rig, monkeypatch)
+    loader: list[bool] = []
+    rig.during_synth["c"] = lambda: loader.append(rig.overlay.snapshot()["is_synthesizing"])
+    rig.clock.start(rig.engine._read_text_impl, "a|b|c")
+    rig.clock.advance(0.3)
+    rig.engine.next_chunk()
+    rig.engine.next_chunk()
+    rig.clock.advance(0.2)
+    assert calls == [("a", True), ("b", False), ("c", True)]
+    assert loader == [True]
+    assert rig.speaker.audible == "c"
+    assert rig.overlay.snapshot()["is_synthesizing"] is False
+
+
+def test_a_sentence_never_has_two_writers(
+    rig: Rig, slow: dict[str, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replaying "a" gets to the prefetch of "b" again while it still runs."""
+    slow["b"] = 30.0
+    calls = _record_synths(rig, monkeypatch)
+    rig.clock.start(rig.engine._read_text_impl, "a|b")
+    for _ in range(3):
+        rig.clock.advance(0.3)
+        rig.engine.replay_chunk()
+    rig.clock.advance(40.0)
+    assert [text for text, _ in calls].count("b") == 1
+    assert rig.speaker.heard("b") == _once()
     _assert_finished(rig)
 
 
@@ -136,23 +181,6 @@ def test_next_leaves_a_sentence_the_engine_never_delivers(
     rig.clock.advance(0.2)
     assert rig.speaker.audible == "c"
     assert rig.overlay.snapshot()["overlay_state"] == "reading"
-
-
-def test_next_leaves_a_hung_sentence_it_was_the_first_to_ask_for(
-    rig: Rig, slow: dict[str, float]
-) -> None:
-    """Nobody prefetched "c": the loop itself asked the engine for it."""
-    slow["b"] = slow["c"] = _NEVER
-    rig.clock.start(rig.engine._read_text_impl, "a|b|c|d")
-    rig.clock.advance(0.4)
-    rig.engine.next_chunk()
-    rig.engine.next_chunk()
-    rig.clock.advance(1.0)
-    assert rig.speaker.audible is None
-
-    rig.engine.next_chunk()
-    rig.clock.advance(0.2)
-    assert rig.speaker.audible == "d"
 
 
 @pytest.mark.parametrize("how", ["stop", "new read"])
@@ -176,44 +204,18 @@ def test_a_hung_engine_does_not_hold_the_reader(
     _assert_finished(rig)
 
 
-def test_a_synth_that_outlives_its_read_leaves_no_file(
-    rig: Rig, slow: dict[str, float], tmp_path: Path
+def test_waiting_for_a_sentence_asks_the_extension_hook(
+    rig: Rig, slow: dict[str, float]
 ) -> None:
-    slow["b"] = 30.0
-    rig.clock.start(rig.engine._read_text_impl, "a|b")
-    rig.clock.advance(0.4)
-    rig.engine.stop()
-    rig.clock.advance(60.0)
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_a_burst_on_a_slow_engine_does_not_pile_up_synths(
-    rig: Rig, slow: dict[str, float], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    texts = "abcdefgh"
-    slow.update(dict.fromkeys(texts[1:], 5.0))
-    synthesize = rig.engine._synthesize
-    running = [0, 0]  # now, most
-
-    def counted(text: str, out_path: Path, backend: Any = None) -> bool:
-        running[0] += 1
-        running[1] = max(running)
-        try:
-            return synthesize(text, out_path, backend=backend)
-        finally:
-            running[0] -= 1
-
-    monkeypatch.setattr(rig.engine, "_synthesize", counted)
-    rig.clock.start(rig.engine._read_text_impl, "|".join(texts))
-    rig.clock.advance(0.4)
-    for _ in texts[1:]:
-        rig.engine.next_chunk()
-        rig.clock.advance(0.15)
-    rig.clock.advance(30.0)
-
-    assert running[1] == playback.MAX_LIVE_SYNTHS
-    assert rig.speaker.heard("h") == _once()
-    _assert_finished(rig)
+    """An extension cancels its own read: no new token, nothing signalled."""
+    slow["b"] = _NEVER
+    owner, reader = machine._owned_read(rig, "a|b|c")
+    rig.clock.advance(3.0)
+    assert _runs(rig, reader)
+    owner.cancelled.set()
+    rig.clock.advance(playback.PREFETCH_DRAIN_S + 0.2)
+    assert not _runs(rig, reader)
+    assert rig.speaker.heard("c") == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +286,49 @@ def test_a_press_after_stop_does_nothing(rig: Rig, slow: dict[str, float]) -> No
     rig.engine.stop()
     rig.engine.next_chunk()
     rig.clock.advance(5.0)
+    _assert_finished(rig)
+
+
+def test_a_press_while_a_new_read_loads_does_not_act_on_the_old_one(
+    rig: Rig, slow: dict[str, float]
+) -> None:
+    rig.clock.start(rig.engine._read_text_impl, "a|b")
+    rig.clock.advance(0.3)
+    seen: list[str] = []
+
+    def press() -> None:
+        rig.engine.next_chunk()
+        seen.append(rig.overlay.snapshot()["overlay_state"])
+
+    rig.during_synth["new"] = press
+    rig.clock.start(rig.engine._read_text_impl, "new")
+    assert seen == ["loading"]
+    rig.clock.advance(5.0)
+    assert rig.speaker.heard("new") == _once()
+    _assert_finished(rig)
+
+
+def test_stop_as_the_first_sentence_gets_ready_leaves_nothing_to_navigate(
+    rig: Rig, slow: dict[str, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop lands after the reader asked whether it is cancelled, before it
+    publishes its sentences."""
+    is_cancelled = rig.engine._is_cancelled
+    armed: list[bool] = []
+
+    def then_stop(token: int) -> bool:
+        answer = is_cancelled(token)
+        if armed:
+            armed.clear()
+            rig.engine.stop()
+        return answer
+
+    monkeypatch.setattr(rig.engine, "_is_cancelled", then_stop)
+    rig.during_synth["a"] = lambda: armed.append(True)
+    rig.clock.start(rig.engine._read_text_impl, "a|b")
+    rig.engine.next_chunk()
+    rig.clock.advance(5.0)
+    assert rig.speaker.heard("a") == 0.0
     _assert_finished(rig)
 
 
@@ -433,6 +478,30 @@ def test_no_text_selected_is_not_cut_by_the_end_of_the_read(rig: Rig, timers: _T
     rig.clock.advance(1.0)
     assert rig.engine.is_speaking is False
     _assert_message_runs_its_time(rig.overlay, timers, t("overlay.msg.no_text_selected"))
+
+
+def test_a_message_whose_timer_is_gone_does_not_stay_for_good(rig: Rig, timers: _Timers) -> None:
+    """Resuming restarts the sentence's clock, which cancels a pending hide."""
+    rig.clock.start(rig.engine._read_text_impl, "text")
+    rig.clock.advance(0.3)
+    rig.engine.pause_toggle()
+    rig.selection.append("")
+    rig.clock.start(rig.engine._queue_selection_impl)
+    rig.engine.pause_toggle()
+    rig.clock.advance(0.2)
+    assert timers.armed is None
+    rig.clock.advance(5.0)
+    assert rig.overlay.snapshot()["overlay_message"] == ""
+    assert timers.armed.seconds == rig.overlay.config["auto_hide_ms"] / 1000
+    _assert_finished(rig)
+
+
+def test_the_end_of_a_read_drops_the_loader_under_a_message(timers: _Timers) -> None:
+    overlay = WebOverlay({"show_overlay": True})
+    overlay.show_message("message")
+    overlay.begin_synth()
+    overlay.set_state("done")
+    _assert_message_runs_its_time(overlay, timers, "message")
 
 
 def test_a_new_read_replaces_the_message_at_once(
