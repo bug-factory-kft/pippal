@@ -181,6 +181,9 @@ class TTSEngine:
         self._sync_overlay_paused()
         ov = self._overlay()
         if ov is not None and was_speaking:
+            # "done" lets a message finish its time on screen; Stop does not.
+            if hasattr(ov, "clear_message"):
+                ov.clear_message()
             ov.set_state("done")
 
     def pause_toggle(self) -> None:
