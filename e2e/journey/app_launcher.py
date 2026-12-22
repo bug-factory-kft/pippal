@@ -4,8 +4,8 @@ production ``main()``.
 
 This is **not** production code and is **not** imported by the app. It
 is the entry point the journey conftest spawns as a fresh subprocess
-per journey (``py -3.11 e2e/journey/app_launcher.py``). It does exactly
-three additive things, none of which change app behaviour:
+per journey (``py -3.11 e2e/journey/app_launcher.py``). It does four
+additive things, none of which change app code:
 
 1. Reads ``PIPPAL_JOURNEY_CDP_PORT`` (set by the conftest to a free
    port) and assigns it to ``webview.settings['REMOTE_DEBUGGING_PORT']``
@@ -20,13 +20,18 @@ three additive things, none of which change app behaviour:
    ``reader_app_web.py`` shim's sys.path rule) so the launched app is
    this branch's code, never a globally installed pippal.
 
-3. Calls the unmodified ``pippal.web_ui.app_web.main()``.
+3. Hands the environment to ``_journey_voice.arm``: a journey that is not
+   about speech synthesis gets a stand-in voice through the official
+   ``plugins.register_engine`` seam (``PIPPAL_JOURNEY_VOICE=stand-in``;
+   unset means the real piper), and started chunks are written to a journal
+   the test can wait on (``PIPPAL_JOURNEY_PLAYBACK_LOG``).
+
+4. Calls the unmodified ``pippal.web_ui.app_web.main()``.
 
 ``PIPPAL_DATA_DIR`` (fresh per journey), ``PIPPAL_CMD_SERVER_PORT`` /
 ``PIPPAL_CMD_SERVER_TOKEN`` (the already-landed opt-in hermetic IPC
 hooks) and any piper/voice placement are all arranged by the conftest
-in the child's environment before this process starts; this launcher
-only flips on the debug endpoint.
+in the child's environment before this process starts.
 """
 
 from __future__ import annotations
@@ -43,6 +48,18 @@ _CHECKOUT = _HERE.parents[2]
 _SRC = _CHECKOUT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+
+
+# Playwright starts its own Chromium with these switches, but it attaches to
+# this WebView2, so they have to be passed here. Without them Chromium puts a
+# covered or hidden window to sleep: it stops painting it and lowers the
+# priority of its process. A page in that state answers a busy machine late
+# or not at all, and which window covers which is chance in a test run.
+_KEEP_WINDOWS_AWAKE = (
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+)
 
 
 def _enable_cdp() -> int:
@@ -66,14 +83,14 @@ def _enable_cdp() -> int:
     # WebView2 CreationProperties (before webview.start()). Setting it
     # here, in the launcher, leaves production app_web.py untouched.
     webview.settings["REMOTE_DEBUGGING_PORT"] = port
-    # Belt-and-braces: also set the env var WebView2 itself honours, so
-    # the CDP endpoint comes up even if a pywebview version differs.
-    extra = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
-    flag = f"--remote-debugging-port={port}"
-    if flag not in extra:
-        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-            f"{extra} {flag}".strip()
-        )
+    # WebView2 appends the switches of this env var to the ones the app
+    # passes. The port is here too, so the CDP endpoint comes up even if a
+    # pywebview version differs.
+    extra = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").split()
+    for flag in (f"--remote-debugging-port={port}", *_KEEP_WINDOWS_AWAKE):
+        if flag not in extra:
+            extra.append(flag)
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = " ".join(extra)
     return port
 
 
@@ -85,7 +102,12 @@ def main() -> None:
     print(f"[journey-launcher] PIPPAL_DATA_DIR={os.environ.get('PIPPAL_DATA_DIR')}",
           flush=True)
 
+    import _journey_voice
+
     from pippal.web_ui.app_web import main as app_main
+
+    # After the import: importing pippal registers the real piper engine.
+    print(f"[journey-launcher] {_journey_voice.arm(dict(os.environ))}", flush=True)
 
     app_main()
 

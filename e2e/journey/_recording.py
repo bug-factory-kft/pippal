@@ -48,6 +48,11 @@ foreign-CDP attachment:
 
 Every capture path is **best-effort and non-fatal**: any failure to
 start/stop a recorder is swallowed and must never fail the journey.
+
+It is not free, though: the encoder and the trace snapshots run on the same
+cores as the app. ``PIPPAL_JOURNEY_RECORD=0`` turns all of this off (the CI
+gate does). The timeouts below only bound the recorder's own clean-up; no
+journey result depends on them.
 """
 
 from __future__ import annotations
