@@ -172,10 +172,11 @@ machine and stay covered by Tier-1's per-control real-effect tests:
   the **real launched desktop process** services the registered command
   end-to-end (Tier-1 only simulates it with a standalone command
   server). Tier-1's hermetic coverage stays the merge-gate row.
-- **The other pause paths.** J8 pauses and resumes through the panel's own
-  pause button (UC-D5/UC-D10). The global hotkey is an OS keystroke CDP
-  cannot drive, and the IPC `/pause` *control route* is off in the launched
-  app, so `POST /pause` genuinely 404s there.
+- **The other pause paths.** J8 pauses and resumes with the call that the
+  panel's own pause button sends (UC-D5/UC-D10). The global hotkey is an OS
+  keystroke CDP cannot drive. The IPC `/pause` *control route* works in the
+  launched app, but it ends in the same `engine.pause_toggle`, so no journey
+  repeats it.
 - **Physical speaker output.** Asserting audible sound needs a loopback
   capture device this machine has none of. J2 asserts the engine
   *effect* (a real, non-silent RIFF/WAVE whose sound was started,
@@ -301,12 +302,10 @@ over a foreign-CDP attach (`e2e/journey/_recording.py`):
 Every capture path is **best-effort and non-fatal**: a recording
 failure is swallowed and can never fail the journey under test.
 
-## Getting the Tier-2 evidence as a downloadable GitHub artifact
+## Where the Tier-2 evidence of a local run goes
 
-Tier-1 uploads its Playwright report as a CI artifact because it runs
-on the Session-0 runner. Tier-2 **cannot** run there (it needs a
-visible desktop), so the evidence becomes a downloadable artifact via
-a two-step, additive flow:
+The evidence stays on the machine that ran the journeys. Nothing is
+uploaded to GitHub as an artifact:
 
 1. **Run the journeys as the logged-in interactive user**:
 
@@ -333,10 +332,8 @@ a two-step, additive flow:
    **`workflow_dispatch` only**) runs a single job on the same
    self-hosted Windows host. It runs **no journey** (no desktop
    needed) — it only reads `%LOCALAPPDATA%\pippal-tier2-evidence\
-   latest\` and `actions/upload-artifact@v4`s it as
-   **`tier2-journey-evidence`** (14-day retention) plus a job summary.
-   Download that artifact from the **Tier-2 Evidence Publish** workflow
-   run in the Actions tab.
+   latest\` and writes a job summary: where the bundle is, how many files
+   it has and how big it is.
 
 It is `workflow_dispatch` **only**, so it is **not** a required check
 and cannot interfere with the Tier-1 merge gate. If `gh` is missing

@@ -253,7 +253,9 @@ equal the Total.
 > 404s by default — `control_routes_enabled=False`, `command_server.py`
 > route gating unchanged); J8 covers only the genuinely-reachable UC-D3
 > transport, and UC-D5/UC-D10 stay covered by their existing Tier-1 test.
-> (Outdated: the panel has a pause button, and J8 now covers it too.)
+> (Outdated: the panel has a pause button, `POST /pause` works in the
+> launched app, and J8 now pauses, skips and resumes. The same holds for
+> the two Phase-5 notes further down.)
 >
 > Arithmetic is exact: every section's covered+partial+missing equals
 > its Use-cases (14+0+0=14, 21+0+0=21, 9+0+0=9, 10+0+0=10, 9+0+0=9,
@@ -781,6 +783,8 @@ new test files + docs only; `git status` shows only the 2 new files).
   unchanged. **Additive Tier-2 breadth for UC-D3 (already covered
   Tier-1 — no row flip from the journey).** `command_server.py` is
   protected and is **not** changed here to expose the route. ✅
+  (The pause finding is outdated: see the note at the end of the Phase-5
+  finding in the totals section.)
 
 *Actual size:* 3 Tier-1 test functions (close UC-B2/E1/E7) + 2 Tier-2
 journeys (J7/J8). The conditions are real seams (the real served
@@ -828,7 +832,8 @@ Honest-gaps note 6).
 > IPC `/pause` route 404s by default (`control_routes_enabled=False`,
 > `command_server.py` protected); those rows stay covered by their
 > existing Tier-1 test, the journey covers only the genuinely-reachable
-> UC-D3 transport. Covered 60 → 63, partial 3 → 0 (UC-B2/E1/E7
+> UC-D3 transport (outdated, J8 now covers pause too). Covered 60 → 63,
+> partial 3 → 0 (UC-B2/E1/E7
 > removed), missing unchanged at 2 (UC-C9 + UC-E9 honestly remain).
 > Sections B (21/0/0), E (8/0/1) recomputed directly from the per-row
 > cells; every section's covered+partial+missing equals its Use-cases

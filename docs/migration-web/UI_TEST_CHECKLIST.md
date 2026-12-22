@@ -327,7 +327,7 @@ PipPal") — and even then the underlying callable is `[x]`.
 | 10.2 | **UC-E1** replay a **specific** Recent item + the **empty-state** item (`app_web.py:76-93`; `engine.py:532-550`) — the **verbatim** `app_web.build_tray_menu` pystray menu + a real `plugins.register_engine` WAV backend so the engine `is_ready()` and the real `_replay_text_impl` does NOT short-circuit; invoking the real `replay_handler` closure for a *specific* entry drives the *unmodified* `pippal.playback` and the **exact replayed text** lands in the real `WebOverlay` (asserted via the real served `bridge.engine_state()` `chunk_text` — "BRAVO" not "ALPHA", text-specific not a token bump); the disabled `(empty)` item's real `enabled is False` + genuine no-op asserted on a fresh profile; replay does not re-record history (the genuine `replay_text`≠`read_text` contract) | `test_core_phase5.py::test_tray_recent_replay_specific_item_and_empty_state_real_effect` | [x] (Tier-1) **partial → covered** |
 | 10.3 | **UC-E7** global-hotkey **repeat-dedup / physical-modifier exact-match** edge logic (`hotkey.py:293-358`) — feeds the **real** `HotkeyManager._on_event` the *exact* synthetic event objects the `keyboard` hook passes, for a **modifier-free** combo so the real `_physical_modifiers()` `GetAsyncKeyState` read is deterministically empty in an automated context (no-tautology precondition asserts it); asserts the real effects: first `down` → handler fires exactly once + returns `False` (suppress); held-key repeat `down`s do NOT re-fire + stay suppressed; `up` → `True` + clears the real `_held_non_mod`/`_suppressed_non_mod`; an unregistered key passes through + never fires; a fresh press after `up` fires again exactly once (per-press, not a latch). Only the OS delivering the keystroke is skipped; the secure-desktop ghost-modifier *transition* stays an OS boundary (unit-noted, recorded honestly) | `test_core_phase5.py::test_hotkey_repeat_dedup_and_exact_match_real_effect` | [x] (Tier-1) **partial → covered** |
 | 10.4 | **UC-B11/B13/B12** — install the Windows right-click entry, read a file **through it**, remove it — **Tier-2 J7** on the **REAL launched** WebView2 desktop app. The launched app's OWN real `bridge.install_context_menu` does the genuine per-user HKCU `reg add`; real registry keys asserted present with the real `%1` command; the **exact registered command** (`python -m pippal.open_file <file>`, what Explorer spawns) is run with THIS launched app's hermetic IPC identity so the **real running desktop process's real engine** reads the file (live `POST /bridge` engine_state + Recent history); real `bridge.remove_context_menu` deletes the keys, registry asserted clean. Hermetic: machine-wide registry lock (same as the Tier-1 shell test) + ALWAYS-remove teardown; privilege-independent. Real recording artifact attached like J1–J6 | `test_journey_phase5.py::test_j7_context_menu_install_read_through_it_remove` | [x] (Tier-2 — **additive breadth for already-covered UC-B11/B13/B12**, no row flip) |
-| 10.5 | **UC-D3** replay/prev/next reader transport during a real read — **Tier-2 J8** on the **REAL launched** app's overlay. A real multi-chunk read (`chunk_total=4` verified); `next`/`prev` genuinely move the real `chunk_idx` (0→1→0 verified), `replay` accepted + process alive — driven through the launched app's OWN real `POST /bridge` `overlay_action` (the **exact transport the real desktop overlay window's prev/replay/next buttons use**, `webui/js/app.js:606-619`). Pause holds the read, also across a skip, and resume plays the chunk the user went to (UC-D5/UC-D10). Real recording artifact attached like J1–J6 | `test_journey_phase5.py::test_j8_replay_skip_transport_during_real_read` | [x] (Tier-2 — **additive breadth for already-covered UC-D3**, no row flip) |
+| 10.5 | **UC-D3** replay/prev/next reader transport during a real read — **Tier-2 J8** on the **REAL launched** app's overlay. A real multi-chunk read (`chunk_total=4` verified); `next`/`prev` genuinely move the real `chunk_idx` (0→1→0 verified), `replay` accepted + process alive — driven through the launched app's OWN real `POST /bridge` `overlay_action` (the **exact transport the real desktop overlay window's prev/replay/next buttons use**, `webui/js/overlay.js`). Pause holds the read, also across a skip, and resume plays the chunk the user went to (UC-D5/UC-D10). Real recording artifact attached like J1–J6 | `test_journey_phase5.py::test_j8_replay_skip_transport_during_real_read` | [x] (Tier-2 — **additive breadth for already-covered UC-D3**, no row flip) |
 
 ---
 
@@ -932,9 +932,10 @@ WebView2 runtime, *not* `HeadlessChrome` — plus the app's own
   end-to-end (Tier-1 only simulates it with a standalone command
   server). Tier-1's hermetic coverage stays as the merge-gate row.
 - **The other pause paths (UC-D5/UC-D10)** — J8 pauses, skips while
-  paused and resumes through the panel's own pause button. The global
-  hotkey is an OS keystroke CDP cannot drive, and the IPC `/pause` control
-  route is off in the launched app.
+  paused and resumes with the call that the panel's own pause button sends.
+  The global hotkey is an OS keystroke CDP cannot drive. The IPC `/pause`
+  control route works in the launched app, but it ends in the same
+  `engine.pause_toggle`, so no journey repeats it.
 - **Physical speaker output** — needs a loopback capture device this
   host lacks; J2 asserts the engine *effect* (real, non-silent RIFF/WAVE +
   karaoke/history), only the acoustic capture is out of scope.
@@ -970,12 +971,10 @@ WebView2 runtime, *not* `HeadlessChrome` — plus the app's own
   on the live launched process; the global HKCU keys serialised under
   the machine-wide lock and removed in teardown (machine state clean).
 
-### Tier-2 two-tier evidence model + recordings (how to get the artifact)
+### Tier-2 evidence of a local run + recordings (where it goes)
 
-Tier-1 uploads its Playwright report as a CI artifact because it runs
-on the Session-0 runner. Tier-2 **cannot** run there (it needs a
-visible desktop), so its evidence becomes a downloadable artifact via
-an additive, two-step flow:
+The evidence stays on the machine that ran the journeys. Nothing is
+uploaded to GitHub as an artifact:
 
 - **Recordings per journey** (`e2e/journey/_recording.py`): a
   scrubbable Playwright **`trace.zip`** (works over
@@ -999,12 +998,9 @@ an additive, two-step flow:
   (`.github/workflows/tier2-evidence-publish.yml`) is
   **`workflow_dispatch` only** — a single job on the same self-hosted
   Windows host that runs **no journey** (no desktop), only reads the
-  staged dir and `actions/upload-artifact@v4`s it as
-  **`tier2-journey-evidence`**. It is **not** a required check and does
-  **not** interfere with the Tier-1 merge gate. Download the artifact
-  from that workflow run in the Actions tab. To get it: run
-  `e2e\journey\run-journey.ps1` as the logged-in user → it stages +
-  triggers publish → download `tier2-journey-evidence`.
+  staged dir and writes a job summary: where the bundle is, how many files
+  it has and how big it is. It is **not** a required check and does **not**
+  interfere with the Tier-1 merge gate.
 - J1 does a **genuine** download of the smallest catalogue voice
   (`en_US-kathleen-low`, ~60 MB on this machine, completes in a few
   seconds; assertion deadline-polls ≤180 s). J2/J4 reuse a

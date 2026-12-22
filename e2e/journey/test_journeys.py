@@ -397,14 +397,17 @@ def test_j2_read_aloud_speaks(real_app, step) -> None:
             lambda: not app.state()["is_speaking"], what="the end of the read"
         )
         assert [s["chunk"] for s in app.sounds()] == [0], app.sounds()
-        # Cut-off audio ends early. A slow machine can only end later, so
-        # this lower bound cannot fail for want of speed.
-        played = time.time() - sound["at"]
-        assert played > sound["seconds"] - 0.5, (
-            f"the read ended after {played:.2f}s of a "
+        # A read that is cut off ends early. Core ends one only after the
+        # whole WAV plus a small pad, and a slow machine can only end later,
+        # so this lower bound cannot fail for want of speed. It is about the
+        # read, not the loudspeaker: how much of a sound is really heard is
+        # measured in tests/test_pause_state_machine.py.
+        lasted = time.time() - sound["at"]
+        assert lasted >= sound["seconds"], (
+            f"the read ended after {lasted:.2f}s of a "
             f"{sound['seconds']:.2f}s WAV"
         )
-        step.check("the read played its one chunk to the end")
+        step.check("the read lasted as long as the WAV of its one chunk")
 
     with step.group(
         "J2.4 Recent history must record the read text (so the user can "

@@ -49,7 +49,7 @@ independently-audited Phase-5 scope.)
   **multi-chunk** read, then the real reader-transport is driven through
   the launched app's own real ``POST /bridge`` ``overlay_action`` — the
   **exact transport the real desktop overlay window's prev/replay/next
-  buttons use** (``webui/js/app.js:606-619`` →
+  buttons use** (``webui/js/overlay.js`` →
   ``bridge.overlay_action`` → ``engine.prev_chunk`` /
   ``replay_chunk`` / ``next_chunk``): **next / prev** genuinely move
   the real ``chunk_idx`` on the running process and start the sound of
@@ -66,11 +66,12 @@ only ``piper.exe`` is not run. Its chunks do not end during the journey, so
 the position moves when the test presses a button and never otherwise.
 
   J8 also covers **pause / resume** (UC-D5/UC-D10) through the same
-  transport, the panel's own pause button. The other pause paths stay out:
-  the global hotkey is an OS keystroke CDP cannot drive, and the IPC
-  ``/pause`` control route is off in the launched app (``app_web.main``
-  never enables ``control_routes_enabled``). What the audio does inside one
-  paused chunk is Tier-1's and the unit tests' business.
+  transport: it sends the ``overlay_action`` that the panel's own pause
+  button sends (``webui/js/overlay.js``). The other two ways to pause end in
+  the same ``engine.pause_toggle`` and are not repeated here: the global
+  hotkey is an OS keystroke CDP cannot drive, and the IPC ``/pause`` route
+  belongs to Tier-1. What the audio does inside one paused chunk is
+  Tier-1's and the unit tests' business.
 
 The hermetic ``cmd_port`` / ``cmd_token`` of the launched app are on the
 ``RealApp`` handle, so J7 can run the registered ``open_file`` command with
@@ -434,7 +435,7 @@ def test_j8_replay_skip_transport_during_real_read(
     accepted op that keeps the read alive. This drives the launched
     app's OWN real ``POST /bridge`` ``overlay_action`` — the EXACT
     transport the real desktop overlay window's prev/replay/next buttons
-    use (``webui/js/app.js:606-619`` → ``bridge.overlay_action`` →
+    use (``webui/js/overlay.js`` → ``bridge.overlay_action`` →
     ``engine.prev_chunk`` / ``replay_chunk`` / ``next_chunk``) — and
     asserts the real engine / real overlay ``chunk_idx`` on the running
     process, and which chunk it really starts to play.
@@ -456,8 +457,9 @@ def test_j8_replay_skip_transport_during_real_read(
         snap = app.state()
         assert snap["overlay_state"] == "reading", snap
         total = snap["chunk_total"]
-        assert total >= 2 and snap["chunk_idx"] == 0, (
-            f"skip/prev/next need a multi-chunk read at its start: {snap}"
+        # J8.5 needs a fourth chunk that nothing has asked for before it.
+        assert total >= 4 and snap["chunk_idx"] == 0, (
+            f"the transport needs a read of 4+ chunks at its start: {snap}"
         )
         step.check(
             f"the launched engine is actively reading, chunk 0 of {total}"
@@ -489,25 +491,34 @@ def test_j8_replay_skip_transport_during_real_read(
         "J8.5 UC-D5/UC-D10 — user pauses, skips while paused and resumes → "
         "the read must be held, move and go on where the user went"
     ):
+        _press(app, "next", expect=1)
         before = len(app.sounds())
         bridge_call(app.bridge_base, "overlay_action", "pause")
         snap = app.state()
         assert snap["is_paused"] and snap["is_speaking"], snap
-        assert snap["chunk_idx"] == 0, snap
+        assert snap["chunk_idx"] == 1, snap
+        # The press itself only leaves the target for the playback loop. The
+        # loop takes it up later, and then has the chunk after the target
+        # made. No earlier step needed chunk 3, so its WAV is the signal that
+        # the skip was carried out. Without this wait a fast test resumes
+        # first, and the skip would run in a read that is not paused at all.
+        ahead = Path(snap["chunk_paths"][3])
+        assert not ahead.exists(), f"chunk 3 was made too early: {ahead}"
         bridge_call(app.bridge_base, "overlay_action", "next")
+        app.wait_until(ahead.exists, what="skip to chunk 2 during the pause")
         snap = app.state()
-        assert snap["is_paused"] and snap["chunk_idx"] == 1, snap
-        step.check("'pause' held the read; 'next' moved it to chunk 1, paused")
+        assert snap["is_paused"] and snap["chunk_idx"] == 2, snap
+        step.check("'pause' held the read; 'next' moved it to chunk 2, paused")
         resumed_at = time.time()
         bridge_call(app.bridge_base, "overlay_action", "pause")
-        sound = app.wait_for_sound(_J8_TEXT, chunk=1, after=before)
+        sound = app.wait_for_sound(_J8_TEXT, chunk=2, after=before)
         # Only a sound that came too early shows here. That a paused read
         # stays silent for as long as it is held is proven on a virtual clock
         # in tests/test_pause_state_machine.py.
-        assert sound["at"] >= resumed_at, "chunk 1 was heard while paused"
+        assert sound["at"] >= resumed_at, "chunk 2 was heard while paused"
         snap = app.state()
         assert not snap["is_paused"] and snap["is_speaking"], snap
-        step.check("resumed: the read goes on with chunk 1")
+        step.check("resumed: the read goes on with chunk 2")
 
     with step.group("J8.6 user closes the panel → the read must stop"):
         bridge_call(app.bridge_base, "overlay_action", "close")
