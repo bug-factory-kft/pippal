@@ -31,7 +31,6 @@ from .paths import TEMP_DIR
 from .text_utils import split_sentences
 from .timing import (
     CHUNK_DEADLINE_PAD_S,
-    MAX_LIVE_SYNTHS,
     PAUSE_POLL_S,
     PLAYBACK_POLL_S,
     PREFETCH_DRAIN_S,
@@ -125,9 +124,6 @@ class PlaybackSession:
     chunk_paths: list[Path]
     backend: TTSBackend | None = None
     prefetch_threads: dict[int, threading.Thread] = field(default_factory=dict)
-    # Set once the read is over: a synth still running then deletes its own
-    # output, because nobody else will.
-    closed: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -281,99 +277,65 @@ def _prepare_first_chunk(
     return False
 
 
-def _wav_ready(path: Path) -> bool:
-    return path.exists() and path.stat().st_size > 0
-
-
-def _start_synth(engine: TTSEngine, session: PlaybackSession, idx: int) -> None:
-    """Synthesise chunk ``idx`` on its own thread, the only writer of its WAV."""
-    path = session.chunk_paths[idx]
-
-    def run() -> None:
-        ok = False
-        try:
-            ok = bool(engine._synthesize(session.chunks[idx], path, backend=session.backend))
-        finally:
-            if session.closed or not ok:
-                safe_unlink(path)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    session.prefetch_threads[idx] = thread
-
-
 def _ensure_chunk_ready(
     engine: TTSEngine,
     session: PlaybackSession,
     idx: int,
     my_token: int | None = None,
 ) -> bool:
-    """Block until session.chunk_paths[idx] is a usable WAV, however long the
-    synth takes. Returns False only if the synth failed, or as soon as the
-    user navigates elsewhere, stops or starts another read.
+    """Block until session.chunk_paths[idx] is a usable WAV. Waits on
+    any in-flight prefetch first to avoid two writers racing on the
+    same file, however long it takes: a slow chunk must not be skipped,
+    and giving up on a hung synth is the backend's job. Returns False if
+    synth failed, or as soon as the user navigates elsewhere, stops or
+    starts another read during that wait.
 
-    There is no time limit of our own: a slow chunk must not be skipped, and
-    giving up on a hung engine is the backend's job. An engine that never
-    returns cannot wedge the reader either, because the synth always runs on
-    its own thread and the user can walk away from it."""
+    A chunk nobody has prefetched, or whose prefetch failed, is synthesised
+    on the calling thread; extensions rely on seeing its failure there."""
+    wav_path = session.chunk_paths[idx]
     existing = session.prefetch_threads.get(idx)
-    if (existing is None or not existing.is_alive()) and _wav_ready(session.chunk_paths[idx]):
-        session.prefetch_threads.pop(idx, None)
-        return True
-    # The chunk is not there yet, so announce the loader via the authoritative
-    # synth event. (An already-prefetched chunk returns above, so the loader
-    # never shows for it — the "loader longer than the load" symptom.)
-    # ``start_chunk`` ends it once the chunk plays.
-    ov = engine._overlay()
-    if ov is not None and hasattr(ov, "begin_synth"):
-        ov.begin_synth()
-    ready = _wait_for_synth(engine, session, idx, my_token)
-    if not ready and ov is not None and hasattr(ov, "end_synth"):
-        ov.end_synth()
-    return ready
-
-
-def _wait_for_synth(
-    engine: TTSEngine,
-    session: PlaybackSession,
-    idx: int,
-    my_token: int | None,
-) -> bool:
-    """Wait for the synth of chunk ``idx``, starting it if nobody has. A failed
-    prefetch gets one more try. See ``_ensure_chunk_ready``."""
-
-    def moved_on() -> bool:
-        return engine._synth_superseded(target_idx=idx) or (
+    while existing is not None and existing.is_alive():
+        if engine._synth_superseded(target_idx=idx) or (
             my_token is not None and engine._is_cancelled(my_token)
-        )
-
-    started = False
-    while True:
-        thread = session.prefetch_threads.get(idx)
-        while thread is not None and thread.is_alive():
-            if moved_on():
-                # Leave the thread registered: a later seek back to this idx
-                # waits for the same writer instead of racing it.
-                return False
-            # Wakes the moment the synth ends. The timeout is only how often
-            # we look for a stop or a navigation: extensions cancel by plain
-            # state changes that nothing signals.
-            thread.join(timeout=PLAYBACK_POLL_S)
-        session.prefetch_threads.pop(idx, None)
-        if _wav_ready(session.chunk_paths[idx]):
-            return not moved_on()
-        if started:
+        ):
+            # Leave the handle in the dict so a later seek-back to this
+            # idx will re-join the same writer instead of orphaning it.
             return False
-        # Synths the user walked away from keep running. Do not let a burst of
-        # presses pile up engine processes on a machine that is already slow.
-        while sum(t.is_alive() for t in session.prefetch_threads.values()) >= MAX_LIVE_SYNTHS:
-            if moved_on():
-                return False
-            time.sleep(PLAYBACK_POLL_S)
-        if moved_on():
+        # Wakes the moment the prefetch ends. The timeout is only how often
+        # we look for a stop or a navigation: extensions cancel by plain
+        # state changes that nothing signals.
+        existing.join(timeout=PLAYBACK_POLL_S)
+    # Join finished (or there was no prefetch) — drop the dead handle.
+    session.prefetch_threads.pop(idx, None)
+    if not wav_path.exists() or wav_path.stat().st_size == 0:
+        # Genuine cache MISS: a real synth must run, so announce the loader
+        # via the authoritative synth event. (A cache HIT skips this entirely,
+        # so the loader never shows for an already-prefetched chunk — the
+        # "loader longer than the load" symptom.)
+        ov = engine._overlay()
+        if ov is not None and hasattr(ov, "begin_synth"):
+            ov.begin_synth()
+        # Cancel-on-navigate: if the user pressed forward/back again while we
+        # were about to synth (or during it), this target is now stale. Abort
+        # so the loop can advance to the new target instead of wedging behind a
+        # blocking synth. ``_synth_superseded`` is the cooperative cancel hook
+        # the engine exposes (checks _skip_to / token against this idx).
+        if engine._synth_superseded(target_idx=idx):
+            if ov is not None and hasattr(ov, "end_synth"):
+                ov.end_synth()
             return False
-        _start_synth(engine, session, idx)
-        started = True
+        if not engine._synthesize(session.chunks[idx], wav_path, backend=session.backend):
+            safe_unlink(wav_path)
+            if ov is not None and hasattr(ov, "end_synth"):
+                ov.end_synth()
+            return False
+        # The synth may have completed AFTER a navigation arrived — re-check so
+        # we don't play a stale target the user already skipped past.
+        if engine._synth_superseded(target_idx=idx):
+            if ov is not None and hasattr(ov, "end_synth"):
+                ov.end_synth()
+            return False
+    return True
 
 
 def _kick_prefetch(
@@ -385,12 +347,19 @@ def _kick_prefetch(
     else already is."""
     if target_idx >= len(session.chunks):
         return
-    if _wav_ready(session.chunk_paths[target_idx]):
+    p = session.chunk_paths[target_idx]
+    if p.exists() and p.stat().st_size > 0:
         return
     existing = session.prefetch_threads.get(target_idx)
     if existing is not None and existing.is_alive():
         return
-    _start_synth(engine, session, target_idx)
+    t = threading.Thread(
+        target=engine._synthesize,
+        args=(session.chunks[target_idx], p, session.backend),
+        daemon=True,
+    )
+    t.start()
+    session.prefetch_threads[target_idx] = t
 
 
 def _claim_audio_start(engine: TTSEngine, my_token: int) -> bool:
@@ -735,13 +704,12 @@ def _cleanup_chunk_paths(paths: list[Path]) -> None:
 
 
 def _cancel_exit(session: PlaybackSession) -> None:
-    """Drain any in-flight synth threads (best-effort, one short timeout for
-    all of them) before unlinking chunk files. A synth that outlives the
-    drain removes its own wav when it ends, see ``_start_synth``."""
-    session.closed = True
-    drain_until = time.monotonic() + PREFETCH_DRAIN_S
+    """Drain any in-flight prefetch threads (best-effort, short timeout)
+    before unlinking chunk files. Without the drain, a running prefetch
+    could write a wav to TEMP_DIR after we've already cleaned up,
+    leaving an orphan until the next process restart."""
     for t in list(session.prefetch_threads.values()):
         if t.is_alive():
-            t.join(timeout=max(0.0, drain_until - time.monotonic()))
+            t.join(timeout=PREFETCH_DRAIN_S)
     session.prefetch_threads.clear()
     _cleanup_chunk_paths(session.chunk_paths)

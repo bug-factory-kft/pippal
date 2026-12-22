@@ -14,11 +14,9 @@ CHUNK_DEADLINE_PAD_S: float = 0.05
 PAUSE_POLL_S: float = 0.08
 # Best-effort wait on a prefetch thread at cancel-exit. Long enough for
 # a normal subprocess.run to finish flushing, short enough that Stop
-# still feels instant. A synth that takes longer deletes its own wav.
+# still feels instant. A pathological hung prefetch (synth >2s past
+# Stop) will leak its wav to TEMP_DIR until process restart.
 PREFETCH_DRAIN_S: float = 2.0
-# How many synths of one read may run at once before a new one waits: the
-# prefetch, the chunk the user stepped to, and one they walked away from.
-MAX_LIVE_SYNTHS: int = 3
 
 # ----- selection capture -----
 # How long to wait for the foreground app to populate the clipboard
