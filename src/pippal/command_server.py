@@ -278,12 +278,20 @@ def start_command_server(
                 return True
             # Wrong/absent identity: behave exactly like an unknown
             # route so a probing/stale client gets the same 404 it
-            # would for any other unsupported request. Drain any request
-            # body FIRST and ask for a clean close: a BaseHTTPRequest-
-            # Handler that responds + closes without consuming the
-            # pending POST body makes Windows RST the socket, which the
-            # client sees as ConnectionAbortedError instead of a clean
-            # 404 (an intermittent failure under load / parallel runs).
+            # would for any other unsupported request.
+            self._reject_unread(404)
+            return False
+
+        def _reject_unread(self, code: int) -> None:
+            """Answer ``code`` to a request whose body nobody has read.
+
+            Drain the body FIRST and ask for a clean close: a
+            BaseHTTPRequestHandler that responds + closes without
+            consuming the pending POST body makes Windows RST the socket,
+            which the client sees as ConnectionAbortedError instead of
+            the status (an intermittent failure under load / parallel
+            runs).
+            """
             try:
                 length = int(self.headers.get("Content-Length", 0) or 0)
             except (TypeError, ValueError):
@@ -299,8 +307,7 @@ def start_command_server(
                 except Exception:
                     pass
             self.close_connection = True
-            self.send_error(404)
-            return False
+            self.send_error(code)
 
         def _ok(self) -> None:
             self.send_response(200)
@@ -333,14 +340,14 @@ def start_command_server(
             command = _CONTROL_COMMAND_ROUTES.get(self.path)
             if command is not None:
                 if not control_routes_enabled:
-                    self.send_error(404)
+                    self._reject_unread(404)
                     return
                 self._handle_command(command)
                 return
 
             json_command = _CONTROL_JSON_COMMAND_ROUTES.get(self.path)
             if json_command is not None and not control_routes_enabled:
-                self.send_error(404)
+                self._reject_unread(404)
                 return
 
             length = int(self.headers.get("Content-Length", 0) or 0)
