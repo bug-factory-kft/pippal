@@ -42,10 +42,10 @@ it is made green on the supported Python path.
    now run under `self.lock`.
 6. ✅ Token-read pattern — `_is_cancelled(my_token)` reads
    `self.token` under the lock; all hot-loop checks route through it.
-7. ✅ Prefetch race — `_kick_prefetch` records the spawned thread
-   and the main loop joins (`existing.join(timeout=20)`) before
-   re-synthesising the same chunk. Refuses to race when the join
-   times out — better a missing chunk than a corrupt WAV.
+7. ✅ Prefetch race — every synth runs on a recorded thread, the only
+   writer of its chunk. The main loop waits for it as long as it
+   takes, so a slow engine never costs a sentence; a stop, a
+   navigation or a new read ends the wait at once.
 8. ✅ Seek-back regenerate — synth result is checked; on failure we
    `safe_unlink` and skip the chunk instead of spinning on a
    0-second deadline with a 0-byte WAV.
