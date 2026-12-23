@@ -6,9 +6,11 @@ interactive logged-in session), attached to by Playwright over CDP and
 driven with real clicks / keystrokes on the real window. Every step is
 framed by *why the user activates the control* and asserts a **real
 effect** on the running process (disk / engine / overlay / history /
-catalogue) — no mocks of the thing under test, deadline-polls not fixed
-sleeps. See ``conftest.py`` for the launch/attach technique and the
-two-tier model.
+catalogue) — no mocks of the thing under test. A step waits for its
+outcome, never for a clock (``_journey_wait.py``). J2 speaks with the real
+piper; J3 and J4 are not about speech synthesis and use the stand-in voice
+(``_journey_voice.py``). See ``conftest.py`` for the launch/attach
+technique and the two-tier model.
 
 Journeys
 --------
@@ -20,17 +22,17 @@ Journeys
   Settings → the voice is selectable/usable.
 * **J2 read-aloud works** (``test_j2_read_aloud_speaks``): an already
   set-up app with a real cached voice + real piper → user triggers
-  read-aloud through the real overlay UI → the real engine speaks: a
-  genuine RIFF/WAVE chunk lands on disk, the reader overlay reaches
-  ``reading`` and the karaoke cursor advances, Recent history records
-  the text.
+  read-aloud through the real overlay UI → the real engine speaks: the
+  sound of a genuine, non-silent RIFF/WAVE chunk is started, the karaoke
+  clock runs on that WAV's length, the read ends by itself, Recent
+  history records the text.
 * **J3 settings journey** (``test_j3_settings_persist_and_behave``):
   user opens Settings → changes ``show_overlay`` off → Save → the value
   persists in config.json AND has the behavioural effect (with the
   panel disabled a real read does not surface the reader overlay), then
   re-enables it and a real read DOES surface it.
 * **J4 onboarding finish** (``test_j4_onboarding_finish_activates``):
-  set-up app, first run → user plays the sample (real engine) →
+  set-up app, first run → user plays the sample →
   Finish setup → ``first_run_activation.json`` is really written
   complete on disk.
 * **J5 notices** (``test_j5_view_open_source_notices``): user opens the
@@ -57,16 +59,15 @@ Non-journey-able controls (honest notes) are listed at the bottom of
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
 from _journey_helpers import (
     bridge_call,
     config_on_disk,
-    deadline_poll,
     history_on_disk,
     installed_voice_files,
-    is_riff_wave,
 )
 
 pytestmark = pytest.mark.journey
@@ -92,14 +93,14 @@ def _attached_to_real_app(app, step) -> None:
     assert "/index.html" in url and "127.0.0.1" in url, url
     # The live DOM carries the app's own markers.
     brand = app.page.locator("#brand-name")
-    brand.wait_for(state="attached", timeout=15000)
+    brand.wait_for(state="attached")
     step.check(
         f"attached to REAL app window — CDP build {browser_build!r}, "
         f"page {url!r}"
     )
 
 
-def _reopen_surface(app, view: str, step, timeout: int = 25000):
+def _reopen_surface(app, view: str, step):
     """Re-open ``view`` and attach to its freshest real window.
 
     The real ``open_*_window`` host callback focuses an existing window
@@ -125,15 +126,13 @@ def _reopen_surface(app, view: str, step, timeout: int = 25000):
             "voices": "open_voice_manager_window",
             "notices": "open_notices_window",
         }[view])
-    page = app.reattach_page(view_hint=view, timeout=timeout / 1000.0)
+    page = app.reattach_page(view_hint=view)
     # Force a real re-render from the live backend (the window may have
     # only been focused, keeping its old form values in the DOM) and
     # PIN app.page to exactly this reloaded page so the journey drives
     # the window it just re-rendered, not another open one.
-    page.reload(timeout=timeout, wait_until="domcontentloaded")
-    page.wait_for_selector(
-        f'body[data-ready="{view}"]', timeout=timeout
-    )
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector(f'body[data-ready="{view}"]', state="attached")
     app.page = page
     step.check(
         f"real '{view}' surface re-rendered from the live backend "
@@ -141,43 +140,45 @@ def _reopen_surface(app, view: str, step, timeout: int = 25000):
     )
 
 
-def _wait_surface(app, view: str, step, timeout: int = 25000):
+def _wait_surface(app, view: str, step) -> None:
     """Wait until the live page for ``view`` finished its first real
-    render (api.js sets body[data-ready=<view>] only then).
-
-    Robust to the real app opening the surface in a *new* pywebview
-    window: re-resolve the page for ``view`` and wait on its DOM.
-    """
-    import time as _t
-
-    deadline = _t.time() + timeout / 1000.0
-    last_exc = None
-    while _t.time() < deadline:
-        try:
-            page = app.reattach_page(view_hint=view, timeout=5.0)
-        except AssertionError as exc:
-            last_exc = exc
-            continue
-        if f"view={view}" not in (page.url or ""):
-            last_exc = AssertionError(f"page url {page.url!r} != view {view}")
-            _t.sleep(0.3)
-            continue
-        try:
-            page.wait_for_selector(
-                f'body[data-ready="{view}"]', timeout=4000
-            )
-            step.check(
-                f"real '{view}' surface rendered "
-                f"(body[data-ready={view}], {page.url})"
-            )
-            return
-        except Exception as exc:  # not ready yet — keep polling
-            last_exc = exc
-            _t.sleep(0.3)
-    raise AssertionError(
-        f"'{view}' surface never rendered within {timeout}ms "
-        f"(last: {last_exc})"
+    render, following the app into a *new* pywebview window if needed."""
+    page = app.wait_surface(view)
+    step.check(
+        f"real '{view}' surface rendered (body[data-ready={view}], {page.url})"
     )
+
+
+def _install_voice(app, voice_id: str, filename: str, step) -> Path:
+    """Click Install on the voice's row in the attached Voices window and
+    wait for the genuine download. Returns the installed ``.onnx``."""
+    page = app.page
+    step(f"click Install on '{voice_id}' (a genuine HF download)")
+    page.get_by_test_id(f"vm-action-{voice_id}").click()
+
+    status = page.get_by_test_id(f"vm-status-{voice_id}")
+    label = page.get_by_test_id(f"vm-progress-label-{voice_id}")
+
+    def _failed() -> str | None:
+        # The row keeps its error state until the next click.
+        if "err" not in (status.get_attribute("class") or "").split():
+            return None
+        return f"the row says {status.text_content()!r}; toast: {_toast(page)!r}"
+
+    # How long 60 MB take is up to the network. Only a download that stops
+    # moving counts as hung.
+    app.wait_until(
+        lambda: filename in installed_voice_files(app.profile),
+        what=f"the real {filename} (+ .json) on disk",
+        failed=_failed,
+        progress=label.text_content,
+    )
+    return app.profile / "voices" / filename
+
+
+def _toast(page) -> str:
+    """The last toast of the page; its text stays after it has faded."""
+    return page.get_by_test_id("toast").text_content() or ""
 
 
 # ==========================================================================
@@ -246,27 +247,9 @@ def test_j1_first_run_install_voice(real_app, step) -> None:
         f"J1.3 user picks the smallest voice ({J1_VOICE_ID}) and clicks "
         "Install → a REAL voice must download to disk"
     ):
-        row_btn = app.page.get_by_test_id(f"vm-action-{J1_VOICE_ID}")
-        row_btn.wait_for(state="visible", timeout=15000)
-        step(
-            f"click Install on '{J1_VOICE_ID}' (a genuine HF download of "
-            "the smallest catalogue voice)"
-        )
-        row_btn.click()
-
         # Real effect on disk: the .onnx + .onnx.json land in the
-        # running app's real profile voices dir. Deadline-poll (a real
-        # network download is in flight) — no fixed sleep.
-        def _both_files() -> bool:
-            return J1_VOICE_FILE in installed_voice_files(app.profile)
-
-        deadline_poll(
-            _both_files,
-            timeout=180.0,
-            interval=0.5,
-            what=f"real {J1_VOICE_FILE} (+ .json) to land on disk",
-        )
-        onnx = app.profile / "voices" / J1_VOICE_FILE
+        # running app's real profile voices dir.
+        onnx = _install_voice(app, J1_VOICE_ID, J1_VOICE_FILE, step)
         meta = app.profile / "voices" / f"{J1_VOICE_FILE}.json"
         size_mb = onnx.stat().st_size / (1024 * 1024)
         assert onnx.stat().st_size > 1_000_000, onnx.stat().st_size
@@ -289,10 +272,9 @@ def test_j1_first_run_install_voice(real_app, step) -> None:
                     return True
             return False
 
-        deadline_poll(
+        app.wait_until(
             _cat_installed,
-            timeout=20.0,
-            what="running app catalogue to show the voice installed",
+            what="the voice shown as installed in the app's catalogue",
         )
         installed = bridge_call(app.bridge_base, "get_installed_voices")
         assert J1_VOICE_FILE in installed, installed
@@ -309,11 +291,10 @@ def test_j1_first_run_install_voice(real_app, step) -> None:
         # The user closes Voices and the running app still has the
         # voice. Open Settings via the real bridge window flow.
         bridge_call(app.bridge_base, "open_settings_window")
-        app.reattach_page(view_hint="settings", timeout=25.0)
         _wait_surface(app, "settings", step)
         # The Settings Voice combo lists the real installed voice.
         voice_sel = app.page.get_by_test_id("settings-voice")
-        voice_sel.wait_for(state="visible", timeout=10000)
+        voice_sel.wait_for(state="visible")
         opts = app.page.eval_on_selector(
             '[data-testid="settings-voice"]',
             "el => Array.from(el.options).map(o => o.value)",
@@ -329,10 +310,9 @@ def test_j1_first_run_install_voice(real_app, step) -> None:
         )
         step(f"select '{J1_VOICE_FILE}' and Save (make it the active voice)")
         app.page.get_by_test_id("settings-save").click()
-        deadline_poll(
+        app.wait_until(
             lambda: config_on_disk(app.profile).get("voice") == J1_VOICE_FILE,
-            timeout=15.0,
-            what="config.json to record the installed voice",
+            what="the installed voice in config.json",
         )
         step.check(
             f"config.json on disk: voice == {J1_VOICE_FILE} — the "
@@ -383,74 +363,62 @@ def test_j2_read_aloud_speaks(real_app, step) -> None:
         # exact transport the desktop UI uses for read_text).
         bridge_call(app.bridge_base, "read_text", text)
 
-        # Real effect: the engine becomes is_speaking and writes a real
-        # per-chunk WAV file. Poll the running app's own engine_state.
-        def _chunk_paths() -> list:
-            snap = bridge_call(app.bridge_base, "engine_state")
-            return [Path(p) for p in (snap.get("chunk_paths") or [])]
-
-        paths = deadline_poll(
-            lambda: ([p for p in _chunk_paths() if p.exists()] or False),
-            timeout=60.0,
-            what="a real synthesised WAV chunk on disk",
+        # Real effect: piper.exe writes a WAV and the app starts its sound.
+        # If the synthesis fails, core ends the read and this fails at once.
+        sound = app.wait_for_sound(text, chunk=0)
+        backend = app.state().get("backend_class")
+        assert backend == "PiperBackend" and sound["engine"] == "piper", (
+            f"J2 has to speak with the real piper, not {backend} / {sound}"
         )
-        riff = [p for p in paths if is_riff_wave(p)]
-        assert riff, f"no valid RIFF/WAVE chunk produced: {paths}"
-        import wave
-
-        with wave.open(str(riff[0]), "rb") as w:
-            dur = w.getnframes() / float(w.getframerate() or 1)
+        assert sound["wav"], f"the started chunk had no WAV: {sound}"
+        # A stand-in would be silent; speech is not.
+        assert sound["seconds"] > 0.5 and sound["peak"] > 1000, (
+            f"the WAV does not hold speech: {sound}"
+        )
         step.check(
-            f"REAL engine spoke — {riff[0].name}: RIFF/WAVE, {dur:.2f}s "
-            f"PCM, {riff[0].stat().st_size} bytes on disk"
+            f"REAL engine spoke — {sound['wav']}: RIFF/WAVE, "
+            f"{sound['seconds']:.2f}s PCM, peak {sound['peak']}/32767"
         )
 
     with step.group(
-        "J2.3 the reader overlay must reach 'reading' and the karaoke "
-        "cursor must advance (the user sees it reading)"
+        "J2.3 the reader overlay must follow the real audio and the read "
+        "must end by itself (the user sees it reading)"
     ):
-        reached = deadline_poll(
-            lambda: bridge_call(app.bridge_base, "engine_state").get(
-                "overlay_state"
-            )
-            in ("reading", "done"),
-            timeout=30.0,
-            what="overlay to reach reading/done",
+        # The karaoke clock runs on the real WAV's duration. The overlay
+        # keeps the value after the read, so a late look finds it too.
+        snap = app.state()
+        assert snap["chunk_duration"] == pytest.approx(sound["seconds"]), (
+            f"the overlay does not follow the WAV: {snap} vs {sound}"
         )
-        step.check(f"reader overlay reached state: {reached!r}")
-        # Karaoke cursor advances: elapsed strictly increases while
-        # reading (the engine drives the overlay's word cursor off the
-        # real WAV duration).
-        s1 = bridge_call(app.bridge_base, "engine_state")
-        e1 = float(s1.get("elapsed") or 0)
-
-        def _advanced() -> bool:
-            s2 = bridge_call(app.bridge_base, "engine_state")
-            return (
-                float(s2.get("elapsed") or 0) > e1
-                or s2.get("overlay_state") == "done"
-            )
-
-        deadline_poll(
-            _advanced, timeout=20.0, what="karaoke cursor (elapsed) to advance"
+        step.check(
+            f"karaoke clock runs on the real WAV ({snap['chunk_duration']:.2f}s)"
         )
-        step.check("karaoke cursor advanced (engine elapsed increased)")
+        app.wait_until(
+            lambda: not app.state()["is_speaking"], what="the end of the read"
+        )
+        assert [s["chunk"] for s in app.sounds()] == [0], app.sounds()
+        # A read that is cut off ends early. Core ends one only after the
+        # whole WAV plus a small pad, and a slow machine can only end later,
+        # so this lower bound cannot fail for want of speed. It is about the
+        # read, not the loudspeaker: how much of a sound is really heard is
+        # measured in tests/test_pause_state_machine.py.
+        lasted = time.time() - sound["at"]
+        assert lasted >= sound["seconds"], (
+            f"the read ended after {lasted:.2f}s of a "
+            f"{sound['seconds']:.2f}s WAV"
+        )
+        step.check("the read lasted as long as the WAV of its one chunk")
 
     with step.group(
         "J2.4 Recent history must record the read text (so the user can "
         "replay it later)"
     ):
-        deadline_poll(
-            lambda: text in bridge_call(app.bridge_base, "get_history"),
-            timeout=20.0,
-            what="Recent history to record the text",
-        )
+        # Core records the text before it starts the synthesis.
+        live = bridge_call(app.bridge_base, "get_history")
+        assert text in live, live
         # And it round-trips to history.json on disk.
-        deadline_poll(
-            lambda: any(text == h for h in history_on_disk(app.profile)),
-            timeout=20.0,
-            what="history.json on disk to contain the text",
-        )
+        on_disk = history_on_disk(app.profile)
+        assert text in on_disk, on_disk
         step.check(
             "Recent history (live + history.json on disk) records the "
             "read text"
@@ -464,7 +432,14 @@ def test_j2_read_aloud_speaks(real_app, step) -> None:
 
 @pytest.mark.parametrize(
     "real_app",
-    [{"seed": "activated", "with_piper": True, "with_voice": True}],
+    [
+        {
+            "seed": "activated",
+            "with_piper": True,
+            "with_voice": True,
+            "stand_in_voice": True,
+        }
+    ],
     indirect=True,
 )
 def test_j3_settings_persist_and_behave(real_app, step) -> None:
@@ -488,16 +463,21 @@ def test_j3_settings_persist_and_behave(real_app, step) -> None:
         "persist to config.json"
     ):
         toggle = app.page.get_by_test_id("settings-show_overlay")
-        toggle.wait_for(state="visible", timeout=10000)
+        toggle.wait_for(state="visible")
         if toggle.is_checked():
             toggle.uncheck()
         step("uncheck show_overlay (user doesn't want the reader panel)")
         app.page.get_by_test_id("settings-save").click()
-        deadline_poll(
-            lambda: config_on_disk(app.profile).get("show_overlay") is False,
-            timeout=15.0,
-            what="config.json show_overlay == False",
+        # The app writes config.json first and its live config after that.
+        app.wait_until(
+            lambda: bridge_call(app.bridge_base, "get_config").get(
+                "show_overlay"
+            )
+            is False,
+            what="show_overlay == False in the app's live config",
         )
+        on_disk = config_on_disk(app.profile)
+        assert on_disk.get("show_overlay") is False, on_disk
         step.check("config.json on disk: show_overlay == False (persisted)")
 
     with step.group(
@@ -506,7 +486,7 @@ def test_j3_settings_persist_and_behave(real_app, step) -> None:
     ):
         _reopen_surface(app, "settings", step)
         reopened = app.page.get_by_test_id("settings-show_overlay")
-        reopened.wait_for(state="visible", timeout=10000)
+        reopened.wait_for(state="visible")
         assert reopened.is_checked() is False, (
             "show_overlay did not survive a Settings reopen"
         )
@@ -516,22 +496,16 @@ def test_j3_settings_persist_and_behave(real_app, step) -> None:
         "J3.4 behavioural effect: with the panel OFF a real read must "
         "NOT surface the reader overlay"
     ):
-        bridge_call(
-            app.bridge_base, "read_text", "Reading with the panel disabled."
-        )
-        # Engine really speaks (chunk appears) but overlay_state stays
-        # idle because show_overlay is off — the setting changed
-        # behaviour, not just a stored value.
-        deadline_poll(
-            lambda: bridge_call(app.bridge_base, "engine_state").get(
-                "is_speaking"
-            )
-            or bridge_call(app.bridge_base, "engine_state").get("chunk_count"),
-            timeout=30.0,
-            what="engine to start a real read",
-        )
-        snap = bridge_call(app.bridge_base, "engine_state")
-        assert snap.get("overlay_state", "idle") == "idle", (
+        text_off = "Reading with the panel disabled."
+        bridge_call(app.bridge_base, "read_text", text_off)
+        # The engine really plays (the sound of the chunk was started) but
+        # overlay_state stays idle because show_overlay is off — the setting
+        # changed behaviour, not just a stored value. The sound comes after
+        # the point where the overlay would have surfaced.
+        sound = app.wait_for_sound(text_off, chunk=0)
+        assert sound["engine"] == "stand-in", sound
+        snap = app.state()
+        assert snap["is_speaking"] and snap["overlay_state"] == "idle", (
             f"overlay surfaced despite show_overlay=False: {snap}"
         )
         step.check(
@@ -549,20 +523,12 @@ def test_j3_settings_persist_and_behave(real_app, step) -> None:
         bridge_call(app.bridge_base, "overlay_action", "close")
         _reopen_surface(app, "settings", step)
         t2 = app.page.get_by_test_id("settings-show_overlay")
-        t2.wait_for(state="visible", timeout=10000)
+        t2.wait_for(state="visible")
         if not t2.is_checked():
             t2.check()
         assert t2.is_checked(), "failed to re-enable show_overlay in the form"
         step("re-check show_overlay and click Save")
         app.page.get_by_test_id("settings-save").click()
-        # The save path toasts "Saved." — wait for the real confirmation
-        # the running backend handled it.
-        try:
-            app.page.get_by_test_id("toast").wait_for(
-                state="visible", timeout=8000
-            )
-        except Exception:
-            pass
         # The running app's own live config must flip back to True
         # (authoritative). NOTE: pippal.config.save_config is
         # diff-based — it only persists keys that DIFFER from the
@@ -571,39 +537,29 @@ def test_j3_settings_persist_and_behave(real_app, step) -> None:
         # real persisted effect of "back to default" is therefore: the
         # live config reads True AND config.json no longer carries an
         # override for it (the J3.2 False override was removed on save).
-        deadline_poll(
+        app.wait_until(
             lambda: bridge_call(app.bridge_base, "get_config").get(
                 "show_overlay"
             )
             is True,
-            timeout=15.0,
-            what="running app live config show_overlay == True",
+            what="show_overlay == True in the app's live config",
         )
-        deadline_poll(
-            lambda: "show_overlay" not in config_on_disk(app.profile),
-            timeout=15.0,
-            what="config.json override for show_overlay removed "
-            "(value back to its default → diff-config omits it)",
-        )
+        on_disk = config_on_disk(app.profile)
+        assert "show_overlay" not in on_disk, on_disk
         step.check(
             "running app live config show_overlay == True and the "
             "config.json False-override was removed (diff-config: a "
             "value back at its default is omitted) — persisted both ways"
         )
-        bridge_call(
-            app.bridge_base, "read_text", "Reading with the panel enabled."
-        )
-        reached = deadline_poll(
-            lambda: bridge_call(app.bridge_base, "engine_state").get(
-                "overlay_state"
-            )
-            in ("reading", "thinking", "done"),
-            timeout=30.0,
-            what="overlay to surface with show_overlay=True",
-        )
+        text_on = "Reading with the panel enabled."
+        before = len(app.sounds())
+        bridge_call(app.bridge_base, "read_text", text_on)
+        app.wait_for_sound(text_on, chunk=0, after=before)
+        snap = app.state()
+        assert snap["overlay_state"] == "reading", snap
         step.check(
-            f"with show_overlay=True a real read surfaced the overlay "
-            f"(state={reached!r}) — behaviour flips both ways"
+            "with show_overlay=True a real read surfaced the overlay "
+            f"(state={snap['overlay_state']!r}) — behaviour flips both ways"
         )
 
 
@@ -614,7 +570,14 @@ def test_j3_settings_persist_and_behave(real_app, step) -> None:
 
 @pytest.mark.parametrize(
     "real_app",
-    [{"seed": "first_run", "with_piper": True, "with_voice": True}],
+    [
+        {
+            "seed": "first_run",
+            "with_piper": True,
+            "with_voice": True,
+            "stand_in_voice": True,
+        }
+    ],
     indirect=True,
 )
 def test_j4_onboarding_finish_activates(real_app, step) -> None:
@@ -641,53 +604,50 @@ def test_j4_onboarding_finish_activates(real_app, step) -> None:
         step.check("no first_run_activation.json yet (not activated)")
 
     with step.group(
-        "J4.2 user clicks 'Play sample' → the real engine must speak the "
+        "J4.2 user clicks 'Play sample' → the engine must play the "
         "activation sample"
     ):
         play = app.page.get_by_test_id("onboarding-play-sample")
-        play.wait_for(state="visible", timeout=15000)
+        sample = bridge_call(app.bridge_base, "get_readiness")["sample_text"]
         step("click 'Play sample' (user verifies they can hear PipPal)")
         play.click()
-        deadline_poll(
-            lambda: bridge_call(app.bridge_base, "engine_state").get(
-                "is_speaking"
-            )
-            or bridge_call(app.bridge_base, "engine_state").get("chunk_count"),
-            timeout=45.0,
-            what="real engine to play the activation sample",
-        )
-        step.check("real engine played the activation sample")
+        sound = app.wait_for_sound(sample, chunk=0)
+        assert sound["engine"] == "stand-in", sound
+        step.check("the engine plays the activation sample")
 
     with step.group(
         "J4.3 user clicks 'Finish setup' → activation must be written "
         "complete on disk"
     ):
-        finish = app.page.get_by_test_id("onboarding-finish")
-        finish.wait_for(state="visible", timeout=10000)
-        deadline_poll(
-            lambda: finish.is_enabled(),
-            timeout=15.0,
-            what="Finish button to enable after the sample played",
+        page = app.page
+
+        def _page_error() -> str | None:
+            # This surface toasts only what a bridge call failed with.
+            return _toast(page) or None
+
+        finish = page.get_by_test_id("onboarding-finish")
+        app.wait_until(
+            finish.is_enabled,
+            what="an enabled Finish button after the sample",
+            failed=_page_error,
         )
+        status = page.get_by_test_id("onboarding-status")
+        playing = status.text_content()
         step("click 'Finish setup' (user confirms PipPal works)")
         finish.click()
-
-        def _activated() -> bool:
-            st = bridge_call(app.bridge_base, "get_activation_state")
-            return bool(st.get("is_complete"))
-
-        deadline_poll(
-            _activated,
-            timeout=20.0,
-            what="running app to report activation complete",
+        # The page changes its status line once the app has answered.
+        app.wait_until(
+            lambda: status.text_content() != playing,
+            what="the page's answer to 'Finish setup'",
+            failed=_page_error,
         )
+        step.check(f"the page says: {status.text_content()!r}")
+        # From here on it has to be true: nothing left to wait for.
+        state = bridge_call(app.bridge_base, "get_activation_state")
+        assert state.get("is_complete"), state
         # Real on-disk truth.
         marker = app.profile / "first_run_activation.json"
-        deadline_poll(
-            lambda: marker.exists(),
-            timeout=15.0,
-            what="first_run_activation.json on disk",
-        )
+        assert marker.exists(), "no first_run_activation.json on disk"
         import json
 
         data = json.loads(marker.read_text("utf-8"))
@@ -722,7 +682,6 @@ def test_j5_view_open_source_notices(real_app, step) -> None:
 
     with step.group("J5.1 open the real Settings window"):
         bridge_call(app.bridge_base, "open_settings_window")
-        app.reattach_page(view_hint="settings", timeout=25.0)
         _wait_surface(app, "settings", step)
 
     with step.group(
@@ -730,13 +689,12 @@ def test_j5_view_open_source_notices(real_app, step) -> None:
         "must open with the resolved licences text"
     ):
         btn = app.page.get_by_test_id("settings-view-licences")
-        btn.wait_for(state="visible", timeout=10000)
+        btn.wait_for(state="visible")
         step("click 'View licences…' (user checks what is bundled)")
         btn.click()
-        app.reattach_page(view_hint="notices", timeout=25.0)
         _wait_surface(app, "notices", step)
         body = app.page.get_by_test_id("notices-body")
-        body.wait_for(state="visible", timeout=10000)
+        body.wait_for(state="visible")
         txt = body.inner_text()
         assert len(txt.strip()) > 50, f"notices body too short: {txt!r}"
         # Cross-check against what the running app's bridge resolved
@@ -778,7 +736,7 @@ def test_j5_view_open_source_notices(real_app, step) -> None:
 # callback, the real installer, the real NEW completion callback, the
 # real shared readiness recomputation. No mock of the unit under test, no
 # tautology (the journey never sets the configured voice — the
-# production callback does), deadline-polls not sleeps, hermetic per-
+# production callback does), waits for outcomes only, hermetic per-
 # journey profile, privilege/host-independent.
 
 UCC9_VOICE_ID = J1_VOICE_ID
@@ -826,7 +784,7 @@ def test_j9_first_run_vm_install_completion_onboarding_ready(
         "window → the REAL Voices window must open (real host callback)"
     ):
         vm_btn = app.page.get_by_test_id("onboarding-open-vm")
-        vm_btn.wait_for(state="visible", timeout=15000)
+        vm_btn.wait_for(state="visible")
         step("click 'Open Voice Manager' on the real onboarding window")
         vm_btn.first.click()
         _wait_surface(app, "voices", step)
@@ -837,24 +795,7 @@ def test_j9_first_run_vm_install_completion_onboarding_ready(
         "a GENUINE download to the real launched app's profile (J1's "
         "real-download pattern)"
     ):
-        row_btn = app.page.get_by_test_id(f"vm-action-{UCC9_VOICE_ID}")
-        row_btn.wait_for(state="visible", timeout=15000)
-        step(
-            f"click Install on '{UCC9_VOICE_ID}' (a real HF download on "
-            "the real launched process)"
-        )
-        row_btn.click()
-
-        def _file_landed() -> bool:
-            return UCC9_VOICE_FILE in installed_voice_files(app.profile)
-
-        deadline_poll(
-            _file_landed,
-            timeout=180.0,
-            interval=0.5,
-            what=f"real {UCC9_VOICE_FILE} (+ .json) to land on disk",
-        )
-        onnx = app.profile / "voices" / UCC9_VOICE_FILE
+        onnx = _install_voice(app, UCC9_VOICE_ID, UCC9_VOICE_FILE, step)
         size_mb = onnx.stat().st_size / (1024 * 1024)
         assert onnx.stat().st_size > 1_000_000, onnx.stat().st_size
         step.check(
@@ -873,9 +814,8 @@ def test_j9_first_run_vm_install_completion_onboarding_ready(
                 "voice"
             ) == UCC9_VOICE_FILE
 
-        deadline_poll(
+        app.wait_until(
             _config_voice_set,
-            timeout=20.0,
             what="running app config voice == the just-installed voice "
             "(set by the NEW install-completion callback)",
         )
@@ -897,9 +837,8 @@ def test_j9_first_run_vm_install_completion_onboarding_ready(
                 "status"
             ) == "ready"
 
-        deadline_poll(
+        app.wait_until(
             _ready,
-            timeout=20.0,
             what="running app shared get_readiness to flip to 'ready'",
         )
         rd1 = bridge_call(app.bridge_base, "get_readiness")
@@ -921,7 +860,7 @@ def test_j9_first_run_vm_install_completion_onboarding_ready(
             "on the real onboarding window after the install"
         )
         app.page.get_by_test_id("onboarding-play-sample").wait_for(
-            state="visible", timeout=10000
+            state="visible"
         )
         step.check(
             "REAL reopened onboarding window renders the READY first-run "

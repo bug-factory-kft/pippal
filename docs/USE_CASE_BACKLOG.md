@@ -253,6 +253,9 @@ equal the Total.
 > 404s by default — `control_routes_enabled=False`, `command_server.py`
 > route gating unchanged); J8 covers only the genuinely-reachable UC-D3
 > transport, and UC-D5/UC-D10 stay covered by their existing Tier-1 test.
+> (Outdated: the panel has a pause button, `POST /pause` works in the
+> launched app, and J8 now pauses, skips and resumes. The same holds for
+> the two Phase-5 notes further down.)
 >
 > Arithmetic is exact: every section's covered+partial+missing equals
 > its Use-cases (14+0+0=14, 21+0+0=21, 9+0+0=9, 10+0+0=10, 9+0+0=9,
@@ -760,11 +763,11 @@ new test files + docs only; `git status` shows only the 2 new files).
   keeps the real read alive — driven through the launched app's OWN
   real `POST /bridge` `overlay_action`, the **exact transport the real
   desktop overlay window's prev/replay/next buttons use**
-  (`webui/js/app.js:606-619`). **HONEST SCOPE FINDING (verified on the
+  (`webui/js/overlay.js`). **HONEST SCOPE FINDING (verified on the
   real launched app — NOT fake-green): UC-D5 (paused chip) / UC-D10
   (pause→silence→resume) are NOT added as a Tier-2 journey leg.** The
   real desktop web overlay window has **no pause control** (only
-  prev/replay/next/close, `webui/js/app.js:614-619`); the web `/bridge`
+  prev/replay/next/close); the web `/bridge`
   exposes no `pause` method; the only genuine product pause paths are
   the **global hotkey** (an OS low-level-keyboard-hook keystroke — the
   documented OS boundary CDP cannot drive) and the IPC `/pause`
@@ -780,6 +783,8 @@ new test files + docs only; `git status` shows only the 2 new files).
   unchanged. **Additive Tier-2 breadth for UC-D3 (already covered
   Tier-1 — no row flip from the journey).** `command_server.py` is
   protected and is **not** changed here to expose the route. ✅
+  (The pause finding is outdated: see the note at the end of the Phase-5
+  finding in the totals section.)
 
 *Actual size:* 3 Tier-1 test functions (close UC-B2/E1/E7) + 2 Tier-2
 journeys (J7/J8). The conditions are real seams (the real served
@@ -790,6 +795,7 @@ real launched app's own bridge + the exact registered `open_file`
 command + the real overlay transport), not mocks. UC-D5/UC-D10's
 launched-app pause path is an honestly-recorded reachability boundary
 (no real user surface + a default-off 404 route), not a fake-green.
+(Outdated: both exist now, and J8 pauses, skips and resumes.)
 UC-C9 and UC-E9 were honestly open at Phase-5 but are **both now closed
 by minimal production fixes in this PR**: UC-C9 by the
 `web_ui/bridge.py` `install_voice` install-completion fix (same shared
@@ -827,7 +833,8 @@ Honest-gaps note 6).
 > IPC `/pause` route 404s by default (`control_routes_enabled=False`,
 > `command_server.py` protected); those rows stay covered by their
 > existing Tier-1 test, the journey covers only the genuinely-reachable
-> UC-D3 transport. Covered 60 → 63, partial 3 → 0 (UC-B2/E1/E7
+> UC-D3 transport (outdated, J8 now covers pause too). Covered 60 → 63,
+> partial 3 → 0 (UC-B2/E1/E7
 > removed), missing unchanged at 2 (UC-C9 + UC-E9 honestly remain).
 > Sections B (21/0/0), E (8/0/1) recomputed directly from the per-row
 > cells; every section's covered+partial+missing equals its Use-cases
@@ -911,6 +918,8 @@ Phase-4. Additive only; not a CI gate.
    journeys and **does not** touch hotkey rebinding, Windows-integration
    round-trip, pause/seek, or any error path on the real launched app.
    Not overclaimed in the checklist text, but worth stating plainly.
+   (Outdated: J6-J9 were added since. J7 covers the Windows-integration
+   round-trip, J8 the transport including pause and seek.)
 5. **Activation/onboarding bookkeeping around real selections
    (`engine.py:381-403`) is now Tier-1-covered (Phase-3).** This was
    previously listed as entirely untested; Phase-3's

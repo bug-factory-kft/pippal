@@ -880,18 +880,29 @@ def test_overlay_drag_repositions_panel(page: Page, app_url: str, backend, step)
 
     Assert that the drag region element is present with the
     pywebview-drag-region CSS class that enables native OS window dragging.
+
+    The panel is hidden by design while the engine is idle, so this is
+    checked during a live read; idle, it only passed when it outran the
+    first engine_state poll.
     """
-    _goto(page, app_url, "overlay", step)
-    drag_region = page.get_by_test_id("overlay-drag-region")
-    expect(drag_region).to_be_visible()
-    classes = drag_region.get_attribute("class") or ""
-    assert "pywebview-drag-region" in classes, (
-        f"overlay-drag-region lacks the pywebview-drag-region class: {classes!r}"
-    )
-    step.check(
-        "overlay-drag-region visible with pywebview-drag-region class "
-        "(native OS window dragging enabled)"
-    )
+    engine = backend["engine"]
+    try:
+        _start_reading_session(page, app_url, step)
+        expect(page.locator("body")).to_have_attribute(
+            "data-overlay-state", "reading", timeout=8000
+        )
+        drag_region = page.get_by_test_id("overlay-drag-region")
+        expect(drag_region).to_be_visible()
+        classes = drag_region.get_attribute("class") or ""
+        assert "pywebview-drag-region" in classes, (
+            f"overlay-drag-region lacks the pywebview-drag-region class: {classes!r}"
+        )
+        step.check(
+            "overlay-drag-region visible with pywebview-drag-region class "
+            "(native OS window dragging enabled)"
+        )
+    finally:
+        engine.stop()
 
 
 # ===========================================================================

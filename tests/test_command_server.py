@@ -204,6 +204,34 @@ class TestServerWiring:
             srv.shutdown()
             srv.server_close()
 
+    @pytest.mark.parametrize("path", ["/settings/apply", "/settings"])
+    def test_disabled_control_route_404_survives_an_unread_body(self, path):
+        """Closing with the POST body unread resets the connection on
+        Windows, so the client loses the 404 it was sent."""
+        port = _free_port()
+        srv = start_command_server(_FakeEngine(), port=port)
+        assert srv is not None
+        body = b"x" * 32768
+        head = (
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                # Headers and body in separate packets, as urllib sends
+                # them: the body reaches a server that has already closed.
+                c.sendall(head)
+                time.sleep(0.05)
+                c.sendall(body)
+                time.sleep(0.2)
+                reply = b""
+                while chunk := c.recv(65536):
+                    reply += chunk
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert reply.split(b"\r\n", 1)[0].split()[1] == b"404"
+
     def test_settings_command_routes_to_callback(self):
         engine = _FakeEngine()
         port = _free_port()

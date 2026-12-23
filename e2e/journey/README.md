@@ -7,8 +7,8 @@ over the Chrome DevTools Protocol and driven with real clicks /
 keystrokes on the real window. Each test is a multi-step **user
 journey** framed by *why the user activates each control*, asserting a
 **real effect** at every step (disk / engine / state / overlay /
-history / catalogue) — no mocks of the thing under test,
-deadline-polls not fixed sleeps.
+history / catalogue) — no mocks of the thing under test. A step waits for
+its outcome, never for a clock (see *What a step waits for*).
 
 ## The two-tier model
 
@@ -31,13 +31,14 @@ two are independent; neither touches the other.
    the app) sets `webview.settings['REMOTE_DEBUGGING_PORT'] = <free
    port>` (and the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=
    --remote-debugging-port=<port>` env WebView2 honours) **before**
-   `webview.start()`, then calls the **unmodified**
+   `webview.start()`, registers the stand-in voice if the journey asked
+   for it (see *What is real in which journey*), then calls the **unmodified**
    `pippal.web_ui.app_web.main()`. pywebview's WebView2 backend appends
    `--remote-debugging-port=<port>` to the WebView2
    `AdditionalBrowserArguments` from that setting, so the real desktop
    window exposes a DevTools endpoint.
-2. **Launch a fresh real app per journey** (`real_app` fixture in
-   `conftest.py`): a fresh isolated `PIPPAL_DATA_DIR` temp profile
+2. **Launch a fresh real app per journey** (`launched_real_app` in
+   `_journey_app.py`, used by the `real_app` fixture): a fresh isolated `PIPPAL_DATA_DIR` temp profile
    (first-run journeys not pre-seeded; "set up" journeys pre-seeded via
    the real `pippal.onboarding`), a free CDP port, and the
    already-landed opt-in hermetic IPC hooks (`PIPPAL_CMD_SERVER_PORT` /
@@ -45,7 +46,7 @@ two are independent; neither touches the other.
    `command_server.py` / `open_file.py` behaviour is unchanged). The
    launcher subprocess runs from **this checkout's own `src`**, never a
    globally installed pippal.
-3. **Attach Playwright over CDP.** Deadline-poll the WebView2
+3. **Attach Playwright over CDP.** Wait for the WebView2
    `http://127.0.0.1:<port>/json/version` endpoint, then
    `chromium.connect_over_cdp(...)` and attach to the real pywebview
    page.
@@ -59,7 +60,7 @@ two are independent; neither touches the other.
    opens another surface (e.g. *Open Voice Manager*), the real app
    creates a **second pywebview window** = a new CDP target. Playwright's
    `connect_over_cdp` snapshots targets at connect time, so the fixture
-   **re-connects** `connect_over_cdp` (`RealApp._reconnect`) to
+   **re-connects** `connect_over_cdp` (`RealApp.connect`) to
    enumerate all current real windows and attaches to the new one. We
    are still driving the genuine pywebview windows — only the
    client-side CDP attachment is refreshed.
@@ -69,18 +70,79 @@ two are independent; neither touches the other.
 Journeys are independent and order-independent — each is its own fresh
 real app instance + fresh profile.
 
+The launcher also passes the Chromium switches that Playwright gives its own
+browser (`--disable-backgrounding-occluded-windows`,
+`--disable-renderer-backgrounding`, `--disable-background-timer-throttling`),
+so a covered or hidden window is not put to sleep. The journeys open several
+windows on one desktop, and which one covers which is chance.
+
+## What is real in which journey
+
+"No mocks of the thing under test" stays the rule. For most journeys speech
+synthesis is *not* the thing under test: they need the app to be reading.
+Running `piper.exe` for them cost many seconds of full CPU load per chunk and
+made the result depend on how fast the machine was. So the app has two voices:
+
+* **the real piper** — `piper.exe` + the real voice, a real download where the
+  journey is about one;
+* **the stand-in voice** (`_journey_voice.py`) — an engine registered through
+  the official `plugins.register_engine` seam. It writes a valid silent WAV at
+  once, 20 minutes long, so a chunk never ends by itself during a journey and
+  the position moves only when the test presses a button. The app, its windows,
+  the text splitter, the playback loop, the overlay, the bridge, the history,
+  the sound output and the readiness checks (which still want the real
+  `piper.exe` and voice files) are the real ones. No app code is changed.
+
+| Journey | Voice | Real, because the journey is about it | Stand-in |
+|---|---|---|---|
+| **J1** | — (no read) | the voice download from the network, the catalogue, the install | — |
+| **J2** | **real piper** | the synthesis and the playback. This one journey proves that PipPal really speaks, and it checks that the WAV is not silent | — |
+| **J3** | stand-in | the setting, `config.json`, whether the reader panel appears | the sound of the two reads |
+| **J4** | stand-in | the onboarding page, its buttons, the activation file | the sound of the sample |
+| **J5**, **J6** | — (no read) | everything | — |
+| **J7** | stand-in | the registry entry, the registered command, the IPC, the engine starting to read that file | the sound of the read |
+| **J8** | stand-in | the transport, the splitter, the playback loop, the overlay position | the sound of the chunks |
+| **J9** | — (no read) | the voice download, the install-completion callback, the readiness | — |
+
+Every journey that reads asserts that it got the voice in this table.
+
+## What a step waits for
+
+`_journey_wait.wait_until` is the only wait. A step ends
+
+1. as soon as the outcome is there;
+2. as soon as the app reports a failure: its process exited, the read ended
+   without the sound (synthesis failed), another chunk played, the bridge
+   answered with an error, the page shows one;
+3. or, if neither ever happens, at the **hang guard**: `HANG_GUARD_S = 240`,
+   the one clock of the suite, also Playwright's default timeout. It is not a
+   speed limit. It is above the 180 s after which core itself gives up on a
+   `piper.exe` run, so a stuck engine is reported by the app. A download
+   reports progress, and there the guard starts again with every change.
+
+Do not add a `timeout=` to a journey. A step that seems to need one is missing
+a signal.
+
+The signal for "it speaks" is core's own `playback.chunk` diagnostic record,
+emitted when the sound of a chunk has started. The launcher writes each one to
+a journal in the profile (`RealApp.sounds()`). `engine_state` shows only the
+present, so a slow test could miss a short read there; the journal cannot be
+missed.
+
+The harness has its own tests, without a window: `tests/test_journey_harness.py`.
+
 ## The journeys
 
 | Journey | Use-case | Real effect asserted at each step |
 |---|---|---|
 | **J1** `test_j1_first_run_install_voice` | A brand-new user installs a voice so PipPal can read | first launch really shows the setup/onboarding surface · zero voices on disk · clicking *Open Voice Manager* really opens the real Voices window (new CDP target) · clicking *Install* on the smallest catalogue voice (`en_US-kathleen-low`) **really downloads it** — the real `.onnx` (~60 MB) **+** `.onnx.json` land on disk · the running app's live catalogue + `get_installed_voices()` show it installed · reopened Settings offers it and Save records `voice` in `config.json` |
-| **J2** `test_j2_read_aloud_speaks` | A set-up user reads text aloud | the running app has the real voice · read triggered through the real UI → the **real Piper engine speaks**: a genuine **RIFF/WAVE** PCM chunk on disk (parsed by stdlib `wave`) · the reader overlay reaches `reading`/`done` and the karaoke cursor (engine `elapsed`) advances · Recent history (live **and** `history.json` on disk) records the text |
+| **J2** `test_j2_read_aloud_speaks` | A set-up user reads text aloud | the running app has the real voice · read triggered through the real UI → the **real Piper engine speaks**: the sound of a genuine, non-silent **RIFF/WAVE** PCM chunk is started (parsed by stdlib `wave`) · the karaoke clock runs on that WAV's length and the read ends by itself · Recent history (live **and** `history.json` on disk) records the text |
 | **J3** `test_j3_settings_persist_and_behave` | A user changes a setting and it both persists and behaves | turn *Show panel while reading* OFF + Save → `config.json` on disk shows `show_overlay:false` · reopened Settings still shows it OFF · with it OFF a real read keeps the overlay **idle** (genuine behavioural effect, not just a stored value) · turn it back ON + Save → the running app's live config reads `True` and the `config.json` override is removed (diff-config omits a value back at its default) and a real read **surfaces** the overlay — behaviour flips both ways |
-| **J4** `test_j4_onboarding_finish_activates` | A first-run user finishes onboarding | first run with a real engine shows onboarding, no `first_run_activation.json` yet · *Play sample* → the real engine speaks the activation sample · *Finish setup* → the running app reports activation complete **and** `first_run_activation.json` is written complete on disk |
+| **J4** `test_j4_onboarding_finish_activates` | A first-run user finishes onboarding | first run shows onboarding, no `first_run_activation.json` yet · *Play sample* → the engine plays the activation sample · *Finish setup* → the running app reports activation complete **and** `first_run_activation.json` is written complete on disk |
 | **J5** `test_j5_view_open_source_notices` | A licence-conscious user checks what is bundled | *View licences…* in Settings really opens the **Notices** window (new CDP target) showing the genuine licences text the backend resolved from disk, matching the backend resolver |
 | **J6** `test_journey_phase4.py::test_j6_corrupt_config_recovers_to_defaults_and_bak` | A returning user's `config.json` is corrupt; the app must recover | a corrupt `config.json` is pre-written into the fresh profile so the real `load_config` recovery runs at launch · the real app did **not** crash · the real `config.json.bak` is a **byte-for-byte** copy of the user's file · the running app's live `POST /bridge get_config` == the layered defaults · no corrupt config remains (UC-B21) |
-| **J7** `test_journey_phase5.py::test_j7_context_menu_install_read_through_it_remove` | A user installs the Windows right-click entry, reads a file **through it**, removes it | the launched app's OWN real `bridge.install_context_menu` does genuine per-user HKCU `reg add` · the real registry keys exist with the real `%1` command · the **exact registered command** (`python -m pippal.open_file <file>`, what Explorer spawns on a real right-click) is run with THIS launched app's hermetic IPC identity → the **real running desktop process's real engine** reads the file (live `engine_state` + Recent history record it) · real `bridge.remove_context_menu` deletes the keys, the real registry is clean. Hermetic: machine-wide registry lock + always-remove teardown; privilege-independent (UC-B11/B13/B12) |
-| **J8** `test_journey_phase5.py::test_j8_replay_skip_transport_during_real_read` | A user skips/replays a sentence during a real read | a real **multi-chunk** read (`chunk_total=4`) · `next` / `prev` genuinely move the real `chunk_idx` (0→1→0) on the running process · `replay` is a genuine accepted op + the process stays alive — all driven through the launched app's OWN real `POST /bridge` `overlay_action`, the **exact transport the real desktop overlay window's prev/replay/next buttons use** (UC-D3). *Honest finding:* pause/resume (UC-D5/UC-D10) is **not** a journey leg — the real desktop web overlay has no pause control and the IPC `/pause` route 404s by default; those stay covered by their existing Tier-1 test |
+| **J7** `test_journey_phase5.py::test_j7_context_menu_install_read_through_it_remove` | A user installs the Windows right-click entry, reads a file **through it**, removes it | the launched app's OWN real `bridge.install_context_menu` does genuine per-user HKCU `reg add` · the real registry keys exist with the real `%1` command · the **exact registered command** (`python -m pippal.open_file <file>`, what Explorer spawns on a real right-click) is run with THIS launched app's hermetic IPC identity → the **running desktop process's engine** starts to read the file (playback journal, live `engine_state` and Recent history record it) · real `bridge.remove_context_menu` deletes the keys, the real registry is clean. Hermetic: machine-wide registry lock + always-remove teardown; privilege-independent (UC-B11/B13/B12) |
+| **J8** `test_journey_phase5.py::test_j8_replay_skip_transport_during_real_read` | A user skips/replays a sentence during a real read | a **multi-chunk** read (`chunk_total=4`) · `next` / `prev` genuinely move the real `chunk_idx` (0→1→0) on the running process and exactly that chunk is played · `replay` plays the current chunk again and the read stays alive · closing the panel stops it — all driven through the launched app's OWN real `POST /bridge` `overlay_action`, the **exact transport the real desktop overlay window's prev/replay/next buttons use** (UC-D3). Pause holds the read, also across a skip, and resume plays the chunk the user went to (UC-D5/UC-D10). |
 
 ### Genuinely non-journey-able controls (honest notes)
 
@@ -110,20 +172,16 @@ machine and stay covered by Tier-1's per-control real-effect tests:
   the **real launched desktop process** services the registered command
   end-to-end (Tier-1 only simulates it with a standalone command
   server). Tier-1's hermetic coverage stays the merge-gate row.
-- **Reader-transport *pause / resume* (UC-D5/UC-D10).** Honestly **not**
-  a Tier-2 journey leg (verified product fact): the real desktop web
-  overlay window has **no pause control** (only prev/replay/next/close),
-  the web `/bridge` has no `pause` method, and the only genuine pause
-  paths are the global hotkey (an OS keystroke boundary CDP cannot
-  drive) and the IPC `/pause` *control route* which `command_server`
-  gates behind `control_routes_enabled` (default `False`;
-  `app_web.main` never enables it) so `POST /pause` genuinely 404s on
-  the real launched process. J8 covers the genuinely-reachable UC-D3
-  transport; UC-D5/UC-D10 stay covered by their existing Tier-1 test.
+- **The other pause paths.** J8 pauses and resumes with the call that the
+  panel's own pause button sends (UC-D5/UC-D10). The global hotkey is an OS
+  keystroke CDP cannot drive. The IPC `/pause` *control route* works in the
+  launched app, but it ends in the same `engine.pause_toggle`, so no journey
+  repeats it.
 - **Physical speaker output.** Asserting audible sound needs a loopback
-  capture device this machine has none of. J2/J4 assert the engine
-  *effect* (real RIFF/WAVE on disk, overlay/karaoke/history) instead —
-  the audio path is real, only the acoustic capture is not.
+  capture device this machine has none of. J2 asserts the engine
+  *effect* (a real, non-silent RIFF/WAVE whose sound was started,
+  karaoke/history) instead — the audio path is real, only the acoustic
+  capture is not.
 
 ## Run it (as the logged-in interactive user)
 
@@ -169,14 +227,22 @@ contract and writes, under
 | JSON summary (gate status/counts/command) | `journey-gate-summary.json` |
 | Command/context | `journey-gate-command.txt` |
 | Self-contained HTML report | `report.html` |
-| **Per-journey real-window proof** | `playwright-artifacts\journey-windows\<test>.png` (a screenshot of the live desktop window), `<test>.app.log` (the launched app's own stdout), `<test>.cdp.json` (the CDP build string — proves `Edg/…`, not headless), `<test>.recording.txt` (exactly what the recorder captured + how) |
+| **Per-journey real-window proof** | `playwright-artifacts\journey-windows\<test>.png` (a screenshot of the live desktop window), `<test>.app.log` (the launched app's own stdout), `<test>.cdp.json` (the CDP build string — proves `Edg/…`, not headless), `<test>.recording.txt` (exactly what the recorder captured + how), `<test>.playback.jsonl` (every chunk whose sound was started) |
 | **Per-journey recordings** | `playwright-artifacts\journey-recordings\<test>.trace.zip` (scrubbable Playwright trace), `<test>.mp4` (real screen/window video), and — only on the no-ffmpeg fallback — `<test>.frames\` (numbered PNG frames) + `<test>.frames.png` (dense contact-sheet) |
 
 `journey-gate-summary.json` reviewer rule: a journey pass requires
 `status=pass, exit_code=0, tests>0, failures=0, errors=0, skipped=0,
 runs>=2`.
 
+A failed journey also prints the tail of the launched app's log into the
+pytest output, so it survives on a runner that is reset after the job.
+
 ## Recordings (and the honest `connect_over_cdp` caveat)
+
+Recording is **on** for `run-journey.ps1` and **off** in the CI gate
+(`tier2-journey.yml` sets `PIPPAL_JOURNEY_RECORD=0`): the encoder and the
+trace compete with the app for the same cores, and the CI machine is reset
+right after the job. Screenshots and app logs are kept either way.
 
 A journey attaches to an **already-running** WebView2 window with
 Playwright `chromium.connect_over_cdp`. We did **not** launch that
@@ -236,12 +302,10 @@ over a foreign-CDP attach (`e2e/journey/_recording.py`):
 Every capture path is **best-effort and non-fatal**: a recording
 failure is swallowed and can never fail the journey under test.
 
-## Getting the Tier-2 evidence as a downloadable GitHub artifact
+## Where the Tier-2 evidence of a local run goes
 
-Tier-1 uploads its Playwright report as a CI artifact because it runs
-on the Session-0 runner. Tier-2 **cannot** run there (it needs a
-visible desktop), so the evidence becomes a downloadable artifact via
-a two-step, additive flow:
+The evidence stays on the machine that ran the journeys. Nothing is
+uploaded to GitHub as an artifact:
 
 1. **Run the journeys as the logged-in interactive user**:
 
@@ -268,10 +332,8 @@ a two-step, additive flow:
    **`workflow_dispatch` only**) runs a single job on the same
    self-hosted Windows host. It runs **no journey** (no desktop
    needed) — it only reads `%LOCALAPPDATA%\pippal-tier2-evidence\
-   latest\` and `actions/upload-artifact@v4`s it as
-   **`tier2-journey-evidence`** (14-day retention) plus a job summary.
-   Download that artifact from the **Tier-2 Evidence Publish** workflow
-   run in the Actions tab.
+   latest\` and writes a job summary: where the bundle is, how many files
+   it has and how big it is.
 
 It is `workflow_dispatch` **only**, so it is **not** a required check
 and cannot interfere with the Tier-1 merge gate. If `gh` is missing
@@ -282,12 +344,12 @@ Evidence Publish* manually from the Actions tab.
 
 - The J1 voice download is a **genuine** HTTP download of the smallest
   catalogue voice (`en_US-kathleen-low`, labelled *small/fast*). On
-  this machine it is ~60 MB and completes in a few seconds; the
-  assertion deadline-polls up to 180 s. J2/J4 reuse a locally-cached
+  this machine it is ~60 MB and completes in a few seconds; it may take as
+  long as the network needs, as long as it moves. J2 reuses a locally-cached
   real `en_US-ryan-high` voice + the cached real `piper.exe` (copied
-  once into this checkout's `piper/`) so they exercise a real synth
-  without paying a download every run — J1 alone proves the real
-  download path end-to-end.
+  once into this checkout's `piper/`) so it exercises a real synth
+  without paying a download every run. J3/J4/J7/J8 need the same files
+  for the app's readiness checks.
 - These journeys are **excluded from the default `pytest`**
   (`testpaths = tests`) and from Tier-1 `e2e/web`. They never modify
   `command_server.py` / `open_file.py`, `ci.yml` / `e2e-windows.yml` /

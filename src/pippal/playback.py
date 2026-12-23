@@ -17,6 +17,7 @@ import time
 import uuid
 import wave
 import winsound
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -137,6 +138,14 @@ def synthesize_and_play(
     backend: TTSBackend | None = None,
 ) -> None:
     """Play `text`, then drain `engine._queue`. Tokens guard cancellation."""
+    # A pause pressed on an earlier read must not mute this one. The engine's
+    # own entry points already dropped it; this covers extension handlers,
+    # which take a token themselves. A pause pressed on this read (while it
+    # was still loading) carries this token and is kept.
+    with engine.lock:
+        if my_token == engine.token and engine._pause_token != my_token:
+            engine._is_paused = False
+    engine._sync_overlay_paused()
     play_one(engine, text, my_token, backend=backend)
     while True:
         with engine.lock:
@@ -144,10 +153,14 @@ def synthesize_and_play(
                 return
             if not engine._queue:
                 engine.is_speaking = False
+                # The read is over: a pause that arrived on its very last
+                # moment has nothing left to hold.
+                engine._is_paused = False
                 break
             next_text = engine._queue.pop(0)
         engine._remember(next_text)
         play_one(engine, next_text, my_token, backend=backend)
+    engine._sync_overlay_paused()
     ov = engine._overlay()
     if ov is not None:
         ov.set_state("done")
@@ -343,6 +356,24 @@ def _kick_prefetch(
     session.prefetch_threads[target_idx] = t
 
 
+def _claim_audio_start(engine: TTSEngine, my_token: int) -> bool:
+    """Decide, in one step under the engine lock, whether this read may start
+    a sound now: not cancelled, not paused, no navigation pending. A yes also
+    clears the "silenced" mark, so any later silencing is seen as one that
+    may have hit the sound about to start."""
+    if engine._is_cancelled(my_token):  # see _wait_for_chunk_end
+        return False
+    with engine.lock:
+        if (
+            my_token != engine.token
+            or engine._is_paused
+            or engine._skip_to is not None
+        ):
+            return False
+        engine._audio_cut_at = None
+        return True
+
+
 def _play_chunk(
     engine: TTSEngine,
     session: PlaybackSession,
@@ -375,27 +406,38 @@ def _play_chunk(
         offset = _karaoke_offset_s(engine)
         ov.start_chunk(chunks[idx], dur, idx, len(chunks), offset_s=offset)
 
-    try:
-        winsound.PlaySound(
-            str(wav_path),
-            winsound.SND_FILENAME | winsound.SND_ASYNC,
-        )
-    except Exception:
-        safe_unlink(wav_path)
-        return idx + 1
+        # ``start_chunk`` clears the overlay's paused flag. The engine may be
+        # paused (a pause pressed while this chunk was still loading, or a
+        # prev/next/replay during a pause), so show its real state again.
+        engine._sync_overlay_paused()
 
-    # A real chunk is now genuinely playing — emit a metadata-only structured
-    # playback diagnostic so Trace records a real playback event for EVERY
-    # engine on the real read path (the default Piper read included), not only
-    # the Pro Kokoro synth path.  char_count is a length only; the read text
-    # never leaves this process via diagnostics.
-    backend = session.backend
-    emit_playback_chunk_diag(
-        char_count=len(chunks[idx]),
-        chunk_index=idx,
-        chunk_total=len(chunks),
-        engine=getattr(backend, "name", None) if backend is not None else None,
-    )
+    def audio_started() -> None:
+        # The chunk's sound has genuinely started — emit a metadata-only
+        # structured playback diagnostic so Trace records a real playback
+        # event for EVERY engine on the real read path (the default Piper read
+        # included), not only the Pro Kokoro synth path.  char_count is a
+        # length only; the read text never leaves this process via diagnostics.
+        backend = session.backend
+        emit_playback_chunk_diag(
+            char_count=len(chunks[idx]),
+            chunk_index=idx,
+            chunk_total=len(chunks),
+            engine=getattr(backend, "name", None) if backend is not None else None,
+        )
+
+    # While the engine is paused nothing starts here: ``_wait_for_chunk_end``
+    # holds the chunk and starts it from its beginning on resume.
+    started = _claim_audio_start(engine, my_token)
+    if started:
+        try:
+            winsound.PlaySound(
+                str(wav_path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC,
+            )
+        except Exception:
+            safe_unlink(wav_path)
+            return idx + 1
+        audio_started()
 
     result = _wait_for_chunk_end(
         engine,
@@ -404,6 +446,8 @@ def _play_chunk(
         wav_path,
         chunks,
         idx,
+        started=started,
+        on_first_start=audio_started,
     )
     if result is WaitResult.CANCELLED:
         _cancel_exit(session)
@@ -470,14 +514,26 @@ def _wait_for_chunk_end(
     wav_path: Path,
     chunks: list[str],
     idx: int,
+    *,
+    started: bool = True,
+    on_first_start: Callable[[], None] | None = None,
 ) -> WaitResult:
     """Block until the chunk finishes, the user seeks, or playback is
     cancelled. Cleanup of files and prefetch threads happens at the
-    `_play_chunk` cancel branch via `_cancel_exit`."""
+    `_play_chunk` cancel branch via `_cancel_exit`.
+
+    ``started`` says whether the caller already started the chunk's sound.
+    If not (the engine was paused), the chunk is held at its beginning and
+    this loop starts it as soon as the engine is not paused, however short
+    the pause was."""
     deadline = time.time() + dur + CHUNK_DEADLINE_PAD_S
     playback_started_at = time.monotonic()
     resume_tail_path: Path | None = None
     ov = engine._overlay()
+    # Where the chunk is held, in seconds; None while its sound is running.
+    held_at: float | None = None if started else 0.0
+    # A silencing mark seen during this hold has been dealt with.
+    cut_handled = False
 
     def purge_audio() -> None:
         try:
@@ -494,7 +550,7 @@ def _wait_for_chunk_end(
         safe_unlink(resume_tail_path)
         resume_tail_path = None
 
-    def restart_original_chunk() -> bool:
+    def play_original_chunk() -> bool:
         nonlocal deadline, playback_started_at
         cleanup_resume_tail(purge_first=True)
         try:
@@ -507,76 +563,115 @@ def _wait_for_chunk_end(
         if ov is not None:
             offset = _karaoke_offset_s(engine)
             ov.start_chunk(chunks[idx], dur, idx, len(chunks), offset_s=offset)
+            engine._sync_overlay_paused()
         playback_started_at = time.monotonic()
         deadline = time.time() + dur + CHUNK_DEADLINE_PAD_S
         return True
 
-    while time.time() < deadline:
-        if engine._is_cancelled(my_token):
-            purge_audio()
+    while True:
+        # One consistent look at everything another thread can change. A new
+        # read replaces the token and clears the pause in one step, so an old
+        # loop can never take that for a resume.
+        with engine.lock:
+            cancelled = my_token != engine.token
+            seeked = engine._skip_to is not None
+            paused = engine._is_paused
+            cut_at = engine._audio_cut_at
+        # ``_is_cancelled`` is the overridable hook: an extension can cancel
+        # one read through it without a new token. It takes the engine lock
+        # itself, so it is asked outside of it.
+        if cancelled or engine._is_cancelled(my_token):
+            if held_at is None:
+                # Our sound may have started after the canceller silenced the
+                # output. The new read may be playing by now too, so leave
+                # the mark that makes its loop recover.
+                engine._silence_audio()
             cleanup_resume_tail()
             return WaitResult.CANCELLED
-        with engine.lock:
-            if engine._skip_to is not None:
-                cleanup_resume_tail(purge_first=True)
-                return WaitResult.SEEKED
-            paused = engine._is_paused
-        if paused:
-            elapsed_s = max(0.0, min(dur, time.monotonic() - playback_started_at))
-            # Hold; pause_toggle silenced audio and froze the overlay.
-            while True:
-                if engine._is_cancelled(my_token):
-                    purge_audio()
-                    cleanup_resume_tail()
-                    return WaitResult.CANCELLED
-                with engine.lock:
-                    if not engine._is_paused or engine._skip_to is not None:
-                        break
-                time.sleep(PAUSE_POLL_S)
-            # If the user pressed prev/next while paused, hand the seek
-            # back WITHOUT restarting playback.
-            with engine.lock:
-                if engine._skip_to is not None:
-                    cleanup_resume_tail(purge_first=True)
-                    return WaitResult.SEEKED
-            # Resumed: continue from the remaining WAV frames instead of
-            # replaying the full chunk from the beginning when possible.
-            tail = _tail_wav_from_elapsed(wav_path, elapsed_s)
-            if tail is None:
-                if not restart_original_chunk():
-                    return WaitResult.RETRYABLE
-                continue
+        if seeked:
+            # prev/next/replay: hand the seek back WITHOUT restarting
+            # playback. If the engine is paused, it stays paused and the
+            # target chunk is held at its beginning.
             cleanup_resume_tail(purge_first=True)
-            resume_tail_path, remaining_dur = tail
-            try:
-                winsound.PlaySound(
-                    str(resume_tail_path),
-                    winsound.SND_FILENAME | winsound.SND_ASYNC,
-                )
-            except Exception:
-                if not restart_original_chunk():
-                    return WaitResult.RETRYABLE
+            return WaitResult.SEEKED
+
+        if held_at is None:
+            if not paused and cut_at is None:
+                if time.time() >= deadline:
+                    break
+                time.sleep(PLAYBACK_POLL_S)
                 continue
-            if ov is not None:
-                # Single source of truth for resume-elapsed: hand the
-                # audio tail's ``elapsed_s`` to the overlay clock directly
-                # via ``resume_elapsed_s`` (NOT folded into ``offset_s``).
-                # ``set_paused(False)`` no longer rebases ``_chunk_start``,
-                # so this is the only rebase on resume — the double-reset
-                # race that restarted the karaoke highlight from word 0 is
-                # gone, and the highlight stays within one word of audio.
-                ov.start_chunk(
-                    chunks[idx],
-                    remaining_dur,
-                    idx,
-                    len(chunks),
-                    offset_s=_karaoke_offset_s(engine),
-                    resume_elapsed_s=elapsed_s,
-                )
-            playback_started_at = time.monotonic() - elapsed_s
-            deadline = time.time() + remaining_dur + CHUNK_DEADLINE_PAD_S
+            # Paused, or silenced by a pause that is already over (or by a
+            # late purge from another thread). Remember where the sound
+            # stopped; the mark is exact even if this thread woke up late.
+            stopped_at = cut_at if cut_at is not None else time.monotonic()
+            held_at = max(0.0, min(dur, stopped_at - playback_started_at))
+            cut_handled = False
+
+        if paused:
+            if cut_at is not None and not cut_handled:
+                # The pause may have silenced the output just before our
+                # sound started: silence it for certain.
+                purge_audio()
+                cut_handled = True
+            time.sleep(PAUSE_POLL_S)
             continue
-        time.sleep(PLAYBACK_POLL_S)
+
+        if started and dur > 0 and held_at >= dur:
+            # Paused after the last sample: nothing is left to play.
+            break
+        if not _claim_audio_start(engine, my_token):
+            continue  # paused, cancelled or navigated since the look above
+
+        if not started:
+            # Held since it was loaded: this is the chunk's first sound.
+            if not play_original_chunk():
+                return WaitResult.RETRYABLE
+            started = True
+            held_at = None
+            if on_first_start is not None:
+                on_first_start()
+            continue
+
+        # Resumed: continue from the remaining WAV frames instead of
+        # replaying the full chunk from the beginning when possible.
+        elapsed_s = held_at
+        held_at = None
+        tail = _tail_wav_from_elapsed(wav_path, elapsed_s)
+        if tail is None:
+            if not play_original_chunk():
+                return WaitResult.RETRYABLE
+            continue
+        cleanup_resume_tail(purge_first=True)
+        resume_tail_path, remaining_dur = tail
+        try:
+            winsound.PlaySound(
+                str(resume_tail_path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC,
+            )
+        except Exception:
+            if not play_original_chunk():
+                return WaitResult.RETRYABLE
+            continue
+        if ov is not None:
+            # Single source of truth for resume-elapsed: hand the
+            # audio tail's ``elapsed_s`` to the overlay clock directly
+            # via ``resume_elapsed_s`` (NOT folded into ``offset_s``).
+            # ``set_paused(False)`` no longer rebases ``_chunk_start``,
+            # so this is the only rebase on resume — the double-reset
+            # race that restarted the karaoke highlight from word 0 is
+            # gone, and the highlight stays within one word of audio.
+            ov.start_chunk(
+                chunks[idx],
+                remaining_dur,
+                idx,
+                len(chunks),
+                offset_s=_karaoke_offset_s(engine),
+                resume_elapsed_s=elapsed_s,
+            )
+            engine._sync_overlay_paused()
+        playback_started_at = time.monotonic() - elapsed_s
+        deadline = time.time() + remaining_dur + CHUNK_DEADLINE_PAD_S
     cleanup_resume_tail()
     return WaitResult.COMPLETED
 

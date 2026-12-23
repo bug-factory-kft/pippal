@@ -19,65 +19,24 @@ live ``POST /bridge`` config + its on-disk profile), with a real
 per-journey recording artifact (ffmpeg ``.mp4`` / contact-sheet,
 exactly as the conftest wires for J1–J5).
 
-WHY a dedicated self-contained launch fixture (additive, no conftest
-change): the shared ``real_app`` fixture seeds a profile *first* and
-launches *immediately*, with only ``first_run`` / ``activated`` seeds —
-there is no hook to pre-write a CORRUPT ``config.json`` before the
-launched ``app_web.main()`` runs ``load_config()``, which is exactly
-when the real recovery happens. ``corrupt_config_app`` here replicates
-the **identical** launch technique the conftest documents (flip on the
-WebView2 CDP port via the unmodified ``app_launcher.py`` → the
-**unmodified** ``pippal.web_ui.app_web.main()``; hermetic IPC via the
-already-landed opt-in ``PIPPAL_CMD_SERVER_*`` core hooks; fresh temp
-profile) and reuses the public ``_recording.JourneyRecorder`` for the
-evidence artifact, mirroring J1–J5 — it only adds the one missing
-ability: write the real corrupt ``config.json`` into the fresh profile
-*before* the real app process starts. No production code is modified
-(strictly additive — new test file + docs only). The seam is purely
-profile *content* (a corrupt file on disk), identical for any caller —
-privilege/host-independent.
+WHY its own fixture: the shared ``real_app`` fixture only knows the
+``first_run`` / ``activated`` seeds, and the corrupt ``config.json`` has to
+be there BEFORE the launched ``app_web.main()`` runs ``load_config()``,
+which is exactly when the real recovery happens. ``corrupt_config_app``
+goes through the same ``launched_real_app`` and only prepares the profile
+differently. The seam is purely profile *content* (a corrupt file on disk),
+identical for any caller — privilege/host-independent.
 """
 
 from __future__ import annotations
 
-import importlib.util as _ilu
 import json
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-
-# Reuse the journey package's own launch primitives + recorder (same
-# directory; the journey conftest puts its dir on sys.path so the plain
-# modules import cleanly regardless of pytest's rootdir — the same rule
-# _journey_helpers / _recording rely on). The journey *conftest* is not
-# importable by bare name (``from conftest import`` resolves to the
-# PARENT e2e/conftest.py under pytest's conftest model), so load THIS
-# directory's conftest explicitly by file path and reuse its documented
-# launch helpers — additive, no conftest change.
-from _journey_helpers import bridge_call, config_on_disk, deadline_poll
-from _recording import JourneyRecorder
-
-_JCONF_PATH = Path(__file__).resolve().parent / "conftest.py"
-_spec = _ilu.spec_from_file_location("_journey_conftest_p4", _JCONF_PATH)
-_jconf = _ilu.module_from_spec(_spec)
-# Register before exec so the @dataclass RealApp's KW_ONLY processing
-# can resolve its own module via sys.modules (stdlib dataclasses does
-# ``sys.modules.get(cls.__module__).__dict__``).
-sys.modules["_journey_conftest_p4"] = _jconf
-_spec.loader.exec_module(_jconf)
-
-CHECKOUT = _jconf.CHECKOUT
-LAUNCHER = _jconf.LAUNCHER
-RealApp = _jconf.RealApp
-_free_port = _jconf._free_port
-_resolve_app_page = _jconf._resolve_app_page
-_wait_cdp = _jconf._wait_cdp
+from _journey_app import RealApp, launched_real_app
+from _journey_helpers import bridge_call, config_on_disk
 
 pytestmark = pytest.mark.journey
 
@@ -99,209 +58,13 @@ def corrupt_config_app(request: pytest.FixtureRequest) -> Iterator[RealApp]:
     """Launch ONE fresh REAL PipPal desktop app whose profile already
     contains a CORRUPT ``config.json`` (written before the process
     starts, so the real ``load_config`` recovery genuinely runs at
-    launch).
+    launch)."""
 
-    Identical launch technique to the conftest ``real_app`` fixture
-    (unmodified ``app_launcher.py`` → unmodified ``app_web.main()``;
-    hermetic IPC via the opt-in core hooks; per-journey recording via
-    the shared ``JourneyRecorder``) — the ONLY addition is the
-    pre-launch corrupt-config write. Tears the app + temp profile down
-    cleanly. Privilege/host-independent: the seam is just a file's
-    bytes under a fresh temp dir."""
-    profile = Path(tempfile.mkdtemp(prefix="pippal-journey-ucb21-"))
-    os.environ["PIPPAL_DATA_DIR"] = str(profile)
+    def _corrupt(profile: Path) -> None:
+        (profile / "config.json").write_bytes(_CORRUPT_CONFIG_BYTES)
 
-    # Re-point the few path constants the pytest-process helpers touch
-    # (the launched subprocess reads PIPPAL_DATA_DIR fresh, so it is
-    # already correct there) — mirrors the conftest real_app fixture.
-    import importlib
-
-    import pippal.paths as _paths
-
-    _paths.DATA_ROOT = profile
-    _paths.VOICES_DIR = profile / "voices"
-    _paths.CONFIG_PATH = profile / "config.json"
-    _paths.HISTORY_PATH = profile / "history.json"
-    _paths.TEMP_DIR = profile / "temp"
-    for _m in ("pippal.config", "pippal.voices", "pippal.onboarding"):
-        try:
-            mod = importlib.import_module(_m)
-            if hasattr(mod, "CONFIG_PATH"):
-                mod.CONFIG_PATH = profile / "config.json"
-            if hasattr(mod, "VOICES_DIR"):
-                mod.VOICES_DIR = profile / "voices"
-            if hasattr(mod, "DATA_ROOT"):
-                mod.DATA_ROOT = profile
-        except Exception:
-            pass
-    for d in (profile, profile / "voices", profile / "temp"):
-        d.mkdir(parents=True, exist_ok=True)
-
-    # ---- THE Phase-4 seam: a REAL corrupt config.json on disk BEFORE
-    #      the real app process starts (so the real load_config recovery
-    #      genuinely runs during the real launch). Pure profile content;
-    #      no production code touched.
-    config_path = profile / "config.json"
-    config_path.write_bytes(_CORRUPT_CONFIG_BYTES)
-
-    cdp_port = _free_port()
-    cmd_port = _free_port()
-    token = "journey-ucb21-" + os.urandom(8).hex()
-
-    env = dict(os.environ)
-    env["PIPPAL_DATA_DIR"] = str(profile)
-    env["PIPPAL_JOURNEY_CDP_PORT"] = str(cdp_port)
-    env["PIPPAL_CMD_SERVER_PORT"] = str(cmd_port)
-    env["PIPPAL_CMD_SERVER_TOKEN"] = token
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-
-    log_path = profile / "app.log"
-    log_fh = open(log_path, "wb")
-    proc = subprocess.Popen(
-        [sys.executable, str(LAUNCHER)],
-        cwd=str(CHECKOUT),
-        env=env,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-    )
-
-    pw_cm = None
-    browser = None
-    app = None
-    recorder = None
-    try:
-        cdp_version = _wait_cdp(cdp_port, proc)
-        from playwright.sync_api import sync_playwright
-
-        pw_cm = sync_playwright().start()
-        browser = pw_cm.chromium.connect_over_cdp(
-            f"http://127.0.0.1:{cdp_port}"
-        )
-
-        def _reconnect_browser():
-            nonlocal browser
-            old = browser
-            browser = pw_cm.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{cdp_port}"
-            )
-            try:
-                old.close()
-            except Exception:
-                pass
-            return browser
-
-        page = _resolve_app_page(browser, reconnect_fn=_reconnect_browser)
-        bridge_base = ""
-        try:
-            u = page.url
-            if "//" in u:
-                bridge_base = u.split("/index.html")[0]
-        except Exception:
-            pass
-
-        app = RealApp(
-            profile=profile,
-            cdp_port=cdp_port,
-            bridge_base=bridge_base,
-            proc=proc,
-            browser=browser,
-            page=page,
-            cdp_version=cdp_version,
-            log_path=log_path,
-            _pw_cm=pw_cm,
-        )
-
-        # ---- Per-journey RECORDING (best-effort, never fails the
-        # journey) — IDENTICAL wiring to the conftest real_app fixture
-        # so UC-B21 attaches the same real evidence artifact as J1–J5.
-        ev = os.environ.get("PIPPAL_JOURNEY_EVIDENCE_DIR")
-        if ev:
-            try:
-                rec_dir = Path(ev) / "journey-recordings"
-                recorder = JourneyRecorder(rec_dir, request.node.name)
-                ctx = None
-                try:
-                    ctx = page.context
-                except Exception:
-                    ctx = None
-                recorder.start(ctx, page)
-            except Exception:
-                recorder = None
-
+    with launched_real_app(request.node.name, prepare=_corrupt) as app:
         yield app
-
-        if recorder is not None:
-            try:
-                cur_page = app.page
-                cur_ctx = None
-                try:
-                    cur_ctx = cur_page.context
-                except Exception:
-                    cur_ctx = None
-                recorder.stop(cur_ctx, cur_page)
-            except Exception:
-                pass
-
-        if ev:
-            try:
-                tname = request.node.name
-                edir = Path(ev) / "journey-windows"
-                edir.mkdir(parents=True, exist_ok=True)
-                try:
-                    app.page.screenshot(
-                        path=str(edir / f"{tname}.png"), timeout=8000
-                    )
-                except Exception:
-                    pass
-                (edir / f"{tname}.app.log").write_text(
-                    app.app_log(), encoding="utf-8", errors="replace"
-                )
-                (edir / f"{tname}.cdp.json").write_text(
-                    json.dumps(app.cdp_version, indent=2), encoding="utf-8"
-                )
-                if recorder is not None:
-                    try:
-                        (edir / f"{tname}.recording.txt").write_text(
-                            "\n".join(recorder.notes) + "\n",
-                            encoding="utf-8",
-                        )
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-    finally:
-        cur = app.browser if app is not None else browser
-        try:
-            if cur is not None:
-                cur.close()
-        except Exception:
-            pass
-        try:
-            if pw_cm is not None:
-                pw_cm.stop()
-        except Exception:
-            pass
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=20,
-            )
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
-        try:
-            log_fh.close()
-        except Exception:
-            pass
-        shutil.rmtree(profile, ignore_errors=True)
 
 
 def _attached_to_real_app(app: RealApp, step) -> None:
@@ -370,14 +133,8 @@ def test_j6_corrupt_config_recovers_to_defaults_and_bak(
         "config.json.bak (the user's bytes are preserved, not destroyed)"
     ):
         # The real load_config (config.py:89-91) does
-        # path.replace(path + '.bak') on a parse error. Deadline-poll
-        # the REAL on-disk profile (no fixed sleep).
-        deadline_poll(
-            lambda: bak_path.exists(),
-            timeout=30.0,
-            what="config.json.bak created by the real load_config "
-                 "recovery",
-        )
+        # path.replace(path + '.bak') on a parse error, before it opens any
+        # window. We are attached to one, so there is nothing to wait for.
         assert bak_path.exists(), (
             f"config.json.bak was not created — the real load_config "
             f"recovery (config.py:89-91) did not run; "

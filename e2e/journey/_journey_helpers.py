@@ -10,14 +10,19 @@ launched process, not a mock.
 from __future__ import annotations
 
 import json
-import time
+import urllib.error
 import urllib.request
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from _journey_wait import HANG_GUARD_S
 
-def bridge_call(base: str, method: str, *args: Any, timeout: float = 30.0) -> Any:
+
+class BridgeError(RuntimeError):
+    """The running app answered a bridge call with an error."""
+
+
+def bridge_call(base: str, method: str, *args: Any) -> Any:
     """Invoke a method on the REAL running app's bridge server.
 
     This is the exact JSON transport the live desktop UI uses
@@ -31,54 +36,24 @@ def bridge_call(base: str, method: str, *args: Any, timeout: float = 30.0) -> An
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        payload = json.loads(r.read().decode("utf-8"))
-    if isinstance(payload, dict) and payload.get("__error__"):
-        raise RuntimeError(f"bridge {method} error: {payload['__error__']}")
-    return payload
-
-
-def deadline_poll(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 30.0,
-    interval: float = 0.25,
-    what: str = "condition",
-) -> Any:
-    """Poll ``predicate`` until it returns a truthy value or the
-    deadline passes. Returns the truthy value; raises AssertionError on
-    timeout. No fixed sleeps — this is a real wait-for-effect loop.
-    """
-    deadline = time.time() + timeout
-    last: Any = None
-    while time.time() < deadline:
-        try:
-            last = predicate()
-        except Exception as exc:  # treat transient errors as "not yet"
-            last = f"<error: {exc}>"
-        else:
-            if last:
-                return last
-        time.sleep(interval)
-    raise AssertionError(
-        f"deadline-poll timed out after {timeout}s waiting for {what} "
-        f"(last={last!r})"
-    )
-
-
-def is_riff_wave(path: Path) -> bool:
-    """True iff ``path`` is a genuine RIFF/WAVE PCM file with frames."""
     try:
-        with path.open("rb") as f:
-            head = f.read(12)
-        if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
-            return False
-        import wave
-
-        with wave.open(str(path), "rb") as w:
-            return w.getnframes() > 0
-    except Exception:
-        return False
+        with urllib.request.urlopen(req, timeout=HANG_GUARD_S) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # An HTTPError is an OSError, which a wait takes for "not reachable
+        # yet". But this is the app's answer, and it is final.
+        answer = exc.read().decode("utf-8", errors="replace")
+        raise BridgeError(f"bridge {method} -> {exc.code}: {answer}") from exc
+    except OSError as exc:
+        # "Refused" can mean "not up yet" and is left to the wait. An accepted
+        # call without an answer is a hang of the app itself: name the call,
+        # or the wait would blame whatever it happened to be waiting for.
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            raise BridgeError(
+                f"the app hangs: bridge {method} did not answer in "
+                f"{HANG_GUARD_S:.0f} s"
+            ) from exc
+        raise
 
 
 def config_on_disk(profile: Path) -> dict:
