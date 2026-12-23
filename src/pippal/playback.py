@@ -705,11 +705,23 @@ def _cleanup_chunk_paths(paths: list[Path]) -> None:
 
 def _cancel_exit(session: PlaybackSession) -> None:
     """Drain any in-flight prefetch threads (best-effort, short timeout)
-    before unlinking chunk files. Without the drain, a running prefetch
-    could write a wav to TEMP_DIR after we've already cleaned up,
-    leaving an orphan until the next process restart."""
-    for t in list(session.prefetch_threads.values()):
+    before unlinking chunk files. A prefetch that takes longer writes its
+    wav after this cleanup. Nothing else ever empties TEMP_DIR, and the wav
+    is the sound of the user's text, so it is deleted once its writer ends."""
+    late: list[tuple[threading.Thread, Path]] = []
+    for idx, t in list(session.prefetch_threads.items()):
         if t.is_alive():
             t.join(timeout=PREFETCH_DRAIN_S)
+        if t.is_alive():
+            late.append((t, session.chunk_paths[idx]))
     session.prefetch_threads.clear()
     _cleanup_chunk_paths(session.chunk_paths)
+    for writer, path in late:
+        threading.Thread(
+            target=_unlink_after, args=(writer, path), daemon=True
+        ).start()
+
+
+def _unlink_after(writer: threading.Thread, path: Path) -> None:
+    writer.join()
+    safe_unlink(path)

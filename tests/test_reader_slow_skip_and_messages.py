@@ -63,7 +63,7 @@ def slow(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
         def is_alive(self) -> bool:
             return self._thread.ident in clock._live
 
-        def join(self, timeout: float) -> None:
+        def join(self, timeout: float = _NEVER) -> None:
             give_up = clock.now + timeout
             while self.is_alive() and clock.now < give_up and not clock._free_run:
                 clock.sleep(min(0.04, give_up - clock.now))
@@ -202,6 +202,28 @@ def test_a_hung_engine_does_not_hold_the_reader(
     rig.clock.advance(5.0)
     assert rig.speaker.heard("c") == 0.0
     _assert_finished(rig)
+
+
+@pytest.mark.parametrize("how", ["stop", "new read", "next, then stop"])
+def test_a_slow_sentence_nobody_waits_for_leaves_no_wav(
+    rig: Rig, slow: dict[str, float], tmp_path: Path, how: str
+) -> None:
+    """The wav is the sound of the user's text, and nothing else deletes it."""
+    slow["b"] = 30.0
+    rig.clock.start(rig.engine._read_text_impl, "a|b|c")
+    rig.clock.advance(3.0)
+    assert rig.speaker.audible is None  # waiting for "b"
+
+    if how == "next, then stop":
+        rig.engine.next_chunk()
+        rig.clock.advance(0.2)
+        assert rig.speaker.audible == "c"
+    if how == "new read":
+        rig.clock.start(rig.engine._read_text_impl, "new")
+    else:
+        rig.engine.stop()
+    rig.clock.advance(40.0)
+    assert [path.name for path in tmp_path.glob("*.wav")] == []
 
 
 def test_waiting_for_a_sentence_asks_the_extension_hook(
