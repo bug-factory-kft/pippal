@@ -765,20 +765,11 @@ def test_read_aloud_synthesis_failed_overlay_message(
     real ``WebOverlay.show_message("Synthesis failed")`` sink
     (``playback.py:166-168``).
 
-    HONEST CORE BEHAVIOUR (verified, documented, not papered over): in
-    *core*, ``playback.synthesize_and_play`` calls
-    ``_prepare_first_chunk`` (which, on the real synth failure, calls the
-    real ``ov.show_message("Synthesis failed")``) and then — because the
-    drained-queue tail runs unconditionally — immediately calls
-    ``ov.set_state("done")``, which clears ``overlay.message`` again. The
-    "Synthesis failed" message is therefore *genuinely emitted at the
-    real sink* but is overwritten within microseconds (no I/O between the
-    two calls), so the 120 ms-polled served DOM / ``snapshot()`` cannot
-    reliably observe the string — asserting it there would be a flake or
-    a tautology. The backlog itself records this as a core/pro asymmetry
-    ("pro covers an analogous path; core does not").
+    The message then stays on screen for ``OVERLAY_MESSAGE_MS``; that is
+    asserted without real time in
+    ``tests/test_reader_slow_skip_and_messages.py``.
 
-    So this test asserts the **real sink invocation** the same way the
+    This test asserts the **real sink invocation** the same way the
     established unit pattern does (``tests/test_engine.py:179`` asserts
     ``overlay.show_message`` was called) — but end-to-end: a REAL synth
     backend registered via the REAL plugin API genuinely fails, the
@@ -896,9 +887,9 @@ def test_read_aloud_synthesis_failed_overlay_message(
             "contract) and NOT the failure-message string"
         )
 
-        # The overlay self-recovers to idle (the trailing set_state(
-        # 'done') arms a real auto-hide; it returns to idle on its own —
-        # a real, observable recovery in the served DOM).
+        # The overlay self-recovers to idle (show_message armed a real
+        # OVERLAY_MESSAGE_MS hide; it returns to idle on its own — a real,
+        # observable recovery in the served DOM).
         def _overlay_idle() -> bool:
             return overlay.snapshot().get("overlay_state") == "idle"
 

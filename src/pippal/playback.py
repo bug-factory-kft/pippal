@@ -194,34 +194,35 @@ def play_one(
         return
 
     idx = 0
-    while idx < len(session.chunks):
+    while True:
         if engine._is_cancelled(my_token):
             _cancel_exit(session)
             return
 
+        # Take a pending navigation, move on or finish — one step under the
+        # lock. A press that lands between two chunks, or on the last moment
+        # of the read, is either honoured here or finds no read to navigate;
+        # it is never dropped after ``seek`` accepted it.
         with engine.lock:
+            if my_token != engine.token:
+                break
+            if engine._skip_to is not None:
+                idx = max(0, min(len(session.chunks) - 1, engine._skip_to))
+                engine._skip_to = None
+            if idx >= len(session.chunks):
+                engine._chunks = []
+                engine._chunk_paths = []
+                break
             engine._chunk_idx = idx
-            engine._skip_to = None
 
-        if not _ensure_chunk_ready(engine, session, idx):
-            # _ensure_chunk_ready bailed. Distinguish a SUPERSESSION (a
-            # navigation arrived mid-synth and set _skip_to to a new target)
-            # from a genuine synth FAILURE / hung-prefetch (no pending nav).
-            # Supersession is *defined* by _skip_to being set, so honour it:
-            # jump the loop to the settled target instead of blindly stepping
-            # to idx + 1. Without this, the final settled target reached via
-            # the supersede path is never driven to _play_chunk ->
-            # set_state("reading") and the overlay stays stuck in "thinking"
-            # (is_synthesizing never clears) — the rapid-Forward wedge.
+        if not _ensure_chunk_ready(engine, session, idx, my_token):
+            # Either the user moved on (cancel or a pending _skip_to; both
+            # are handled at the top of the loop, so a superseded synth jumps
+            # to the settled target) or the synth genuinely FAILED: then step
+            # over this one chunk so it does not wedge the read.
             with engine.lock:
-                pending = engine._skip_to
-                if pending is not None:
-                    pending = max(0, min(len(session.chunks) - 1, pending))
-                    engine._skip_to = None
-            if pending is not None:
-                idx = pending
-            else:
-                idx += 1
+                if engine._skip_to is None:
+                    idx += 1
             continue
         if engine._is_cancelled(my_token):
             _cancel_exit(session)
@@ -233,10 +234,6 @@ def play_one(
             return  # cancelled — _play_chunk already cleaned up
         idx = next_idx
 
-    with engine.lock:
-        if my_token == engine.token:
-            engine._chunks = []
-            engine._chunk_paths = []
     _cancel_exit(session)
 
 
@@ -268,37 +265,46 @@ def _prepare_first_chunk(
         if ov is not None:
             ov.show_message(_t("overlay.msg.synthesis_failed"))
         return False
-    if engine._is_cancelled(my_token):
-        safe_unlink(session.chunk_paths[0])
-        return False
-    with engine.lock:
-        engine._chunks = session.chunks
-        engine._chunk_paths = session.chunk_paths
-        engine._chunk_idx = 0
-        engine._skip_to = None
-    return True
+    if not engine._is_cancelled(my_token):
+        with engine.lock:
+            if my_token == engine.token:
+                engine._chunks = session.chunks
+                engine._chunk_paths = session.chunk_paths
+                engine._chunk_idx = 0
+                engine._skip_to = None
+                return True
+    safe_unlink(session.chunk_paths[0])
+    return False
 
 
 def _ensure_chunk_ready(
     engine: TTSEngine,
     session: PlaybackSession,
     idx: int,
+    my_token: int | None = None,
 ) -> bool:
     """Block until session.chunk_paths[idx] is a usable WAV. Waits on
     any in-flight prefetch first to avoid two writers racing on the
-    same file. Returns False if synth failed or a prefetch is still
-    alive after the timeout (refusing to race on the same path)."""
+    same file, however long it takes: a slow chunk must not be skipped,
+    and giving up on a hung synth is the backend's job. Returns False if
+    synth failed, or as soon as the user navigates elsewhere, stops or
+    starts another read during that wait.
+
+    A chunk nobody has prefetched, or whose prefetch failed, is synthesised
+    on the calling thread; extensions rely on seeing its failure there."""
     wav_path = session.chunk_paths[idx]
     existing = session.prefetch_threads.get(idx)
-    if existing is not None and existing.is_alive():
-        existing.join(timeout=20)
-        if existing.is_alive():
-            # Prefetch is still writing. Don't start a second writer on
-            # the same wav_path — a hung synth here means the user gets
-            # a "skipped" chunk, which is better than a corrupt one.
+    while existing is not None and existing.is_alive():
+        if engine._synth_superseded(target_idx=idx) or (
+            my_token is not None and engine._is_cancelled(my_token)
+        ):
             # Leave the handle in the dict so a later seek-back to this
             # idx will re-join the same writer instead of orphaning it.
             return False
+        # Wakes the moment the prefetch ends. The timeout is only how often
+        # we look for a stop or a navigation: extensions cancel by plain
+        # state changes that nothing signals.
+        existing.join(timeout=PLAYBACK_POLL_S)
     # Join finished (or there was no prefetch) — drop the dead handle.
     session.prefetch_threads.pop(idx, None)
     if not wav_path.exists() or wav_path.stat().st_size == 0:
@@ -458,10 +464,15 @@ def _play_chunk(
         except Exception:
             pass
         with engine.lock:
-            target = engine._skip_to
-            engine._skip_to = None
+            target = engine._skip_to if my_token == engine.token else None
+            if target is not None:
+                target = max(0, min(len(chunks) - 1, target))
+                # Taken and made current in one step, so a press right now
+                # counts from the new chunk.
+                engine._skip_to = None
+                engine._chunk_idx = target
         if target is not None:
-            return max(0, min(len(chunks) - 1, target))
+            return target
     if result is WaitResult.RETRYABLE:
         return idx
 
@@ -694,11 +705,23 @@ def _cleanup_chunk_paths(paths: list[Path]) -> None:
 
 def _cancel_exit(session: PlaybackSession) -> None:
     """Drain any in-flight prefetch threads (best-effort, short timeout)
-    before unlinking chunk files. Without the drain, a running prefetch
-    could write a wav to TEMP_DIR after we've already cleaned up,
-    leaving an orphan until the next process restart."""
-    for t in list(session.prefetch_threads.values()):
+    before unlinking chunk files. A prefetch that takes longer writes its
+    wav after this cleanup. Nothing else ever empties TEMP_DIR, and the wav
+    is the sound of the user's text, so it is deleted once its writer ends."""
+    late: list[tuple[threading.Thread, Path]] = []
+    for idx, t in list(session.prefetch_threads.items()):
         if t.is_alive():
             t.join(timeout=PREFETCH_DRAIN_S)
+        if t.is_alive():
+            late.append((t, session.chunk_paths[idx]))
     session.prefetch_threads.clear()
     _cleanup_chunk_paths(session.chunk_paths)
+    for writer, path in late:
+        threading.Thread(
+            target=_unlink_after, args=(writer, path), daemon=True
+        ).start()
+
+
+def _unlink_after(writer: threading.Thread, path: Path) -> None:
+    writer.join()
+    safe_unlink(path)

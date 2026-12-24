@@ -126,6 +126,17 @@ class WebOverlay:
         if not self._enabled():
             return
         with self._lock:
+            if (
+                state == "done"
+                and self.state == "done"
+                and self.message
+                and self._hide_timer is not None
+            ):
+                # A one-shot message is on screen (a failed synth reports
+                # itself just before its read ends): let it live out its own
+                # time. Anything that is not "done" still replaces it at once.
+                self._is_synthesizing = False
+                return
             self._cancel_hide_locked()
             self.state = state
             self.message = ""
@@ -163,6 +174,12 @@ class WebOverlay:
             # Mirror Tk Overlay._show_message: one-shot messages self
             # dismiss after OVERLAY_MESSAGE_MS regardless of auto_hide_ms.
             self._arm_hide_locked(OVERLAY_MESSAGE_MS)
+
+    def clear_message(self) -> None:
+        """Drop the one-shot message, so the next ``set_state("done")`` ends
+        the panel as if it had never been shown (the user pressed Stop)."""
+        with self._lock:
+            self.message = ""
 
     def hide(self) -> None:
         with self._lock:
