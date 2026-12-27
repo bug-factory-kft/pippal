@@ -24,6 +24,8 @@ name: UI Web E2E
 
 on:
   pull_request:
+    # Draft pull requests run no checks; marking one ready for review starts them.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main, release/**]
   push:
     branches: [main]
@@ -39,7 +41,7 @@ jobs:
     # actions/setup-python@v5 works there. No interactive desktop is
     # needed because the suite is served + headless (see header).
     # Fork PRs must not run on our self-hosted machines.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
     runs-on: bf-windows
 
     steps:

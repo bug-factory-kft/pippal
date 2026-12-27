@@ -34,6 +34,8 @@ name: Tier-2 Journey E2E
 
 on:
   pull_request:
+    # Draft pull requests run no checks; marking one ready for review starts them.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main, release/**]
   workflow_dispatch:
 
@@ -48,7 +50,7 @@ jobs:
     # WebView2 window over CDP. NOT the Session-0 `pippal-windows`
     # service runner (that one has no visible desktop).
     # Fork PRs must not run on our self-hosted machines.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
     runs-on: bf-windows
 
     steps:

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Draft pull requests run no checks; marking one ready for review starts them.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main, release/**]
 
 permissions:
@@ -17,7 +19,7 @@ jobs:
   lint:
     name: Lint
     # Fork PRs must not run on our self-hosted machines.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
     runs-on: bf-windows
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +46,7 @@ jobs:
   unit-tests:
     name: Unit tests
     # Fork PRs must not run on our self-hosted machines.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
     runs-on: bf-windows
     steps:
       - uses: actions/checkout@v4
@@ -109,7 +111,7 @@ jobs:
   benchmarks:
     name: Benchmarks
     # Fork PRs must not run on our self-hosted machines.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
     runs-on: bf-windows
     steps:
       - uses: actions/checkout@v4
