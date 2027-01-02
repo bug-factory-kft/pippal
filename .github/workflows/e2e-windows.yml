@@ -13,12 +13,17 @@ permissions:
   contents: read
   pull-requests: write
 
+# A newer commit on the same pull request replaces the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   install-surface-smoke:
     name: Install surface smoke
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
-    runs-on: bf-windows
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -38,14 +43,14 @@ jobs:
 
   e2e:
     name: Synth pipeline E2E
-    # Self-hosted Windows runner (headless service, Session 0). Tray
+    # GitHub's hosted Windows machine, free for a public repository. Tray
     # / Tk / hotkey hook can't run in this session — those need a
     # logged-in interactive runner. What works headless: the synth
     # subprocess + WAV file inspection, which is the highest-value
     # bit anyway.
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
-    runs-on: bf-windows
+    runs-on: windows-latest
 
     env:
       PIPER_VERSION: "2023.11.14-2"

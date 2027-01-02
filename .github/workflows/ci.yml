@@ -12,6 +12,11 @@ permissions:
   contents: read
   pull-requests: write   # find-comment + create-or-update-comment
 
+# A newer commit on the same pull request replaces the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # ----- Lint -----------------------------------------------------------
   # Cheapest — runs in parallel with the other two so a typo gets
@@ -20,7 +25,7 @@ jobs:
     name: Lint
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
-    runs-on: bf-windows
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -112,7 +117,7 @@ jobs:
     name: Benchmarks
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
-    runs-on: bf-windows
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

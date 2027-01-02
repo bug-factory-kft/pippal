@@ -14,7 +14,7 @@ name: UI Web E2E
 #
 # So there is NO pywebview window and NO interactive desktop / Session
 # 1 requirement: this runs unattended on the headless LocalSystem
-# self-hosted Windows runner. The job fails if any test fails (pytest's
+# Windows runner. The job fails if any test fails (pytest's
 # exit code is the job result).
 #
 # Scope guard: this is additive. It does NOT touch ci.yml /
@@ -34,15 +34,19 @@ on:
 permissions:
   contents: read
 
+# A newer commit on the same pull request replaces the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   web-ui-e2e:
     name: Web UI E2E (served, headless Chromium)
-    # Org-level self-hosted Windows runner (LocalSystem, headless).
-    # actions/setup-python@v5 works there. No interactive desktop is
+    # GitHub's hosted Windows machine, free for a public repository. No interactive desktop is
     # needed because the suite is served + headless (see header).
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
-    runs-on: bf-windows
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +84,7 @@ jobs:
           # (tests/) job in ci.yml is untouched.
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
-          # bf-windows is ~1.7x slower than the previous runner: raise
+          # A shared CI machine can be slow: raise
           # Playwright's default expect() budget (5000 ms) here only.
           PIPPAL_E2E_EXPECT_TIMEOUT_MS: "15000"
         run: |
