@@ -85,7 +85,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
-          python -m pip install faster-whisper
+          # av 19 dropped the metadata_errors argument that faster-whisper 1.2.1
+          # still passes to av.open(). Lift the limit once faster-whisper copes.
+          python -m pip install faster-whisper "av<19"
 
       - name: Run E2E suite
         shell: pwsh
