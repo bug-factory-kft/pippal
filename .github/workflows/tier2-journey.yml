@@ -10,12 +10,10 @@ name: Tier-2 Journey E2E
 # (`connect_over_cdp`). It therefore CANNOT run on the org's Session-0
 # LocalSystem self-hosted runner (`pippal-windows`, no visible desktop).
 #
-# So this job runs on a SECOND self-hosted Windows runner
-# (`pippal-interactive`) that runs IN the logged-in interactive desktop
-# session of the same host (started/persisted by an at-logon Scheduled
-# Task for the interactive user). That runner can show + drive the real
-# window, so this workflow runs the journey itself. The evidence stays
-# on the runner host; nothing is uploaded as an artifact.
+# So this job runs on GitHub's hosted Windows machine, whose jobs run in
+# an interactive desktop session. That machine can show + drive the real
+# window, so this workflow runs the journey itself. The machine is thrown
+# away after the job; nothing is uploaded as an artifact.
 #
 # SCOPE GUARD (additive, non-interfering)
 # ---------------------------------------
@@ -28,9 +26,7 @@ name: Tier-2 Journey E2E
 # * It does not modify command_server.py / open_file.py / pytest.ini /
 #   e2e/web, and the journey dir stays excluded from the default
 #   `python -m pytest` (pytest.ini: testpaths = tests).
-# * It runs on the dedicated `pippal-interactive` runner only -- the
-#   Session-0 `pippal-windows` service runner that serves the Tier-1
-#   gate is left completely untouched.
+# * It uses no secret and publishes nothing.
 
 on:
   pull_request:
@@ -42,22 +38,25 @@ on:
 permissions:
   contents: read
 
+# A newer commit on the same pull request replaces the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   tier2-journey:
     name: Tier-2 user-journey suite (real WebView2 desktop)
-    # The SECOND self-hosted runner -- runs IN the logged-in interactive
+    # GitHub's hosted Windows machine runs the job in an interactive
     # desktop session, so it can show + drive the real pywebview
-    # WebView2 window over CDP. NOT the Session-0 `pippal-windows`
-    # service runner (that one has no visible desktop).
+    # WebView2 window over CDP. Free for a public repository.
     # Fork PRs must not run on our self-hosted machines.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
-    runs-on: bf-windows
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      # bf-windows is a fresh VM for every job: no ~/piper-repro cache as on
-      # the old pippal-interactive host. Fetch the real piper engine and the
+      # Every job gets a fresh machine, without a ~/piper-repro cache. Fetch the real piper engine and the
       # en_US-ryan-high voice the journeys use (same pinned sources as
       # e2e-windows.yml and the in-app Voice Manager), and point the suite
       # at them. No GitHub cache or artifact is involved.
@@ -157,11 +156,11 @@ jobs:
           $lines = @(
             "## Tier-2 Journey E2E",
             "",
-            "Evidence stays on the runner host (no GitHub artifact): $evidence",
+            "Evidence is thrown away with the machine (no GitHub artifact): $evidence",
             "",
             "| | |",
             "|---|---|",
-            "| Runner | self-hosted, windows, pippal-interactive (interactive desktop session) |",
+            "| Runner | GitHub-hosted windows-latest (interactive desktop session) |",
             "| Evidence files | $count |",
             "| Total bytes | $bytes |",
             "",
